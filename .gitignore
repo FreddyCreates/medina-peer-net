@@ -1,0 +1,10 @@
+libvq.so
+__pycache__/
+checkpoint/
+*.vq
+*.sqlite
+*.sqlite-*
+*.part
+*.safetensors
+*.key
+chains/
