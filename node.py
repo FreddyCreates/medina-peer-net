@@ -1,7 +1,7 @@
 """Independent validator process and private-network block transport.
 Default loopback only; use an authenticated private tunnel across machines.
 No public RPC, validator discovery, view-change/fork-choice or public-chain security claim."""
-import argparse, json, pathlib, sqlite3, time, urllib.request
+import argparse, json, pathlib, sqlite3, time, urllib.request, os
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler,HTTPServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -9,6 +9,7 @@ from chain import (Execution,apply,block_id,canonical,check_header,durable_write
                    hash_obj,initial,next_event,public,validate_genesis,verify_votes)
 from runtime import sha
 from weight_store import check_file,read_chunk
+from transport import client,server_socket
 MAX_BODY=1<<20
 class Node:
     def __init__(self,root,model):
@@ -101,12 +102,23 @@ class RPC(BaseHTTPRequestHandler):
 def rpc(url,path,data=None):
     req=urllib.request.Request(url.rstrip('/')+path,data=canonical(data) if data is not None else None,headers={'Content-Type':'application/json'})
     # No system proxy for operator-controlled loopback/private tunnel endpoints.
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=1800) as r:
+    with client(url).open(req,timeout=1800) as r:
         payload=r.read(MAX_BODY+1)
         if len(payload)>MAX_BODY:raise ValueError('Oversized peer response')
         return json.loads(payload)
 
-def network_tick(g,peers,command=None):
+def clear_journal(path):
+    if path is None:return
+    path.unlink(missing_ok=True)
+    fd=os.open(path.parent,os.O_RDONLY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def network_tick(g,peers,command=None,journal=None):
+    # Persist the exact proposed header BEFORE soliciting any durable votes.
+    # A restarted coordinator must finish the same height, even if new work arrived.
+    journal=pathlib.Path(journal) if journal is not None else None
+    pending=json.loads(journal.read_bytes()) if journal is not None and journal.exists() else None
     if len(peers)!=4 or len(set(peers))!=4:raise ValueError('Four distinct peers')
     def fetch(peer,path,data=None):
         try:return peer,rpc(peer,path,data)
@@ -121,26 +133,37 @@ def network_tick(g,peers,command=None):
             for i in range(h['height']+1,height+1):
                 b=rpc(source,f'/block/{i}');verify_votes(g,b);rpc(u,'/commit',b)
         h=rpc(source,'/head')
-        if h['state']['finished'] and command is None:return None
-        header=rpc(source,'/propose',{'command':command} if command is not None else {})
+        if pending is not None:
+            if pending['genesis']!=hash_obj(g):raise ValueError('Journal bound to another genesis')
+            if pending['height']<=height:
+                b=rpc(source,f"/block/{pending['height']}");verify_votes(g,b)
+                if b['header']!=pending:raise ValueError('Journal conflicts with committed block')
+                clear_journal(journal);return b
+            header=pending
+        else:
+            if h['state']['finished'] and command is None:return None
+            header=rpc(source,'/propose',{'command':command} if command is not None else {})
         if header['genesis']!=hash_obj(g) or header['parent']!=tip or header['height']!=height+1:raise ValueError('Bad proposal')
+        if journal is not None and pending is None:durable_write(journal,canonical(header))
         votes=[v for _,v in pool.map(lambda u:fetch(u,'/vote',header),heads) if v]
         b={'header':header,'votes':votes};verify_votes(g,b)
         commits=[v for _,v in pool.map(lambda u:fetch(u,'/commit',b),heads) if v and v['head']==block_id(b)]
         if len({v['validator'] for v in commits})<3:raise RuntimeError('Quorum signed but commit incomplete; rerun for repair')
-        return b
+        clear_journal(journal);return b
 
 def main():
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='cmd',required=True)
     x=sub.add_parser('replica');x.add_argument('chain',type=pathlib.Path);x.add_argument('index',type=int);x.add_argument('dest',type=pathlib.Path)
-    x=sub.add_parser('serve');x.add_argument('root',type=pathlib.Path);x.add_argument('model',type=pathlib.Path);x.add_argument('--port',type=int,required=True)
+    x=sub.add_parser('serve');x.add_argument('root',type=pathlib.Path);x.add_argument('model',type=pathlib.Path);x.add_argument('--port',type=int,required=True);x.add_argument('--bind',default='127.0.0.1');x.add_argument('--tls-ca');x.add_argument('--tls-cert');x.add_argument('--tls-key')
     x=sub.add_parser('tick');x.add_argument('genesis',type=pathlib.Path);x.add_argument('peers',nargs=4);x.add_argument('--run',action='store_true');x.add_argument('--command',type=pathlib.Path)
     a=p.parse_args()
     if a.cmd=='replica':print(replicate(a.chain,a.index,a.dest))
     elif a.cmd=='serve':
         node=Node(a.root,a.model)
         try:
-            with HTTPServer(('127.0.0.1',a.port),RPC) as server:
+            with HTTPServer((a.bind,a.port),RPC) as server:
+                tls=(a.tls_ca,a.tls_cert,a.tls_key)
+                if any(tls) or a.bind!='127.0.0.1':server.socket=server_socket(server.socket,*tls)
                 server.node=node;print(json.dumps(node.status()),flush=True);server.serve_forever()
         finally:node.close()
     else:

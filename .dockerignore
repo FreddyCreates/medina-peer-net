@@ -1,0 +1,9 @@
+checkpoint*/
+*.vq*
+*.safetensors*
+__pycache__/
+tests/
+chains/
+.git
+*.sqlite*
+*.key

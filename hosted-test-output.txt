@@ -1,0 +1,20 @@
+PYTHONPATH=. python3 -m unittest discover -s tests -v
+test_signed_multi_agent_lifecycle_and_replay (test_agents.AgentNetwork.test_signed_multi_agent_lifecycle_and_replay) ... ok
+test_real_quorum_replay_resume_and_tamper (test_chain.ChainTest.test_real_quorum_replay_resume_and_tamper) ... ok
+test_host_auth_recovery_and_durable_agent (test_host.HostTest.test_host_auth_recovery_and_durable_agent) ... ok
+test_four_independent_replica_ledgers_and_recovery (test_network.NetworkTest.test_four_independent_replica_ledgers_and_recovery) ... ok
+test_bounds_and_pause (test_runtime.NativeTests.test_bounds_and_pause) ... ok
+test_q4_q8_against_independent_oracle (test_runtime.NativeTests.test_q4_q8_against_independent_oracle) ... ok
+test_reject_wrong_model_and_duplicate_tensor (test_runtime.NativeTests.test_reject_wrong_model_and_duplicate_tensor) ... ok
+test_bundle_rejects_traversal_extensions_duplicates_oversize (test_software.Artifact.test_bundle_rejects_traversal_extensions_duplicates_oversize) ... ok
+test_verified_scoped_static_publish_and_tamper (test_software.Artifact.test_verified_scoped_static_publish_and_tamper) ... ok
+test_shards_resume_and_exact_bytes (test_stream_pack.Streaming.test_shards_resume_and_exact_bytes) ... Packed 1/2 shards: model-0.safetensors
+Packed 2/2 shards: model-1.safetensors
+ok
+test_private_peer_mutual_tls (test_transport.TLS.test_private_peer_mutual_tls) ... ok
+test_peer_fallback_tamper_resume_and_exact_reconstruction (test_weights.WeightTest.test_peer_fallback_tamper_resume_and_exact_reconstruction) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 9.153s
+
+OK

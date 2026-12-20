@@ -107,3 +107,47 @@ This is an end-to-end native execution/correctness smoke test, not a test of cod
 ## Canonical repository
 
 Medina Peer Net is the independent infrastructure successor to Ventures' native Qwen experimentation. The initial source and signed Qwen3-4B evidence originate from ItsNotAILABS/Senda commit a26bfd911e99cc80357df26674be5dfcd231ee98, directory studio-web/native-qwen. Senda is retained unchanged. This repository owns subsequent chain, inference, agent, and peer networking development. It is public; never commit private keys, credentials, weights, private prompts or node state.
+
+## Persistent private devnet host (production candidate)
+
+The host is a single coordinator with four **separate native validator processes and separate persistent keys/ledgers**. Neither the model nor the agent lives in an external AI API. Every inference transition is recomputed by a validator and certified by three distinct Ed25519 keys. This is not four independent physical machines; do not market a one-host deployment as decentralized or permissionless.
+
+```sh
+pip install -r requirements.txt
+make
+# Generate the operator key OFF the host. Store the private key offline.
+AUTHORITY=$(python agents.py keygen operator.key)
+# Set a randomly generated >=32-character API bearer in the host secret manager.
+export MPN_AUTHORITY_PUBLIC="$AUTHORITY" MPN_ADMIN_TOKEN
+# Start; downloads/packs the pinned 4B checkpoint on first boot.
+python host.py --data ./data --context 1024 --port 8080
+```
+
+The data directory must be mounted on persistent storage, with private permissions. The model, per-validator vote locks and blocks, supervisor queue, pending proposal, deployment grants and artifacts survive restart. Never delete the volume to upgrade. At first startup `/healthz` is process liveness only; `/readyz` remains 503 until actual signed token execution and at least three matching verified heads. `/status` exposes model/genesis/runtime readiness, validator counts and aggregate agent states; never prompts or operator/validator private keys. Authenticated state and submission are under `/private/*`. Set the bearer before exposing the API; use HTTPS outside loopback. If no external authority is supplied, an operator key is created in the private data volume (local development only).
+
+```sh
+# Run locally using the same pinned tokenizer. For remote use select HTTPS.
+python mpnctl.py status
+python mpnctl.py deploy developer --key operator.key --tokenizer data/weights/checkpoint/tokenizer.json --prompt "Design a reliable project status page" --context 1024 --max-new 512
+python mpnctl.py state
+python mpnctl.py build site-builder --key operator.key --tokenizer data/weights/checkpoint/tokenizer.json --prompt "Create a polished responsive personal portfolio" --context 1024 --max-new 768
+```
+
+A signed static-publish grant is bound to the exact deploy command digest, genesis, agent, tokenizer digest and byte budget. When its actual chain mission completes, the host independently verifies each quorum signature and state transition, decodes finalized tokens, validates a strict JSON file bundle, and writes an immutable content-addressed deployment with a receipt. The authenticated `/private/grant/{digest}` endpoint reports pending/published/rejected. Published files are served at `/artifacts/{artifact}/index.html` under sandbox CSP. The model does not receive credentials or shell access; this path publishes static HTML/CSS/JS only, not arbitrary backend services, GitHub pushes, package installs, or trading. Use a separate origin for untrusted app content in a public production environment. Synthetic signed-ledger tests cover artifact publishing/tampering but don't certify real-model software generation.
+
+The supplied Dockerfile and Railway config are a deployment candidate, not a claim of an active hosted instance. Mount persistent storage at `/data`; provide adequate volume for output plus largest source shard (4B: at least 10 GB recommended; 8B: at least 15 GB recommended), memory and CPU. Four processes share the checkpoint file page cache, but each has separate KV memory. The 4B known checkpoint is the default; larger models use explicit manifest selection and separate genesis. Never switch model weights in an existing genesis. For larger contexts/weights perform resource benchmarks first.
+
+### Bigger native checkpoints
+
+```sh
+python prepare_model.py Qwen/Qwen3-8B ./weights8 --bits 4
+python host.py --data ./data8 --manifest ./weights8/manifest.json \
+  --model ./weights8/model.vq --sha256 PACKED_DIGEST \
+  --tokenizer ./weights8/checkpoint/tokenizer.json --tokenizer-sha256 TOKENIZER_DIGEST
+```
+
+The catalog pins Qwen3-8B, Qwen3-14B and Qwen3-32B source revisions; the converter supports dense Qwen3 layouts and per-shard resume. A pinned upstream model is not yet a certified native checkpoint; each requires an actual end-to-end conversion, native inference, and quorum test. MoE architectures are not supported. Larger models may require multi-host storage and hardware beyond a typical workstation.
+
+### Multi-host private transport
+
+Run validators on independent machines with a privately issued CA and unique TLS server/client identities. Bind a validator using `node.py serve ... --bind PRIVATE_IP --port 8600 --tls-ca ca.pem --tls-cert node.pem --tls-key node.key`. Plain HTTP is loopback-only. On the coordinator and weight hydration client, set `MPN_PEER_CA`, `MPN_PEER_CERT`, `MPN_PEER_KEY` to the appropriate CA, client certificate and private key files. Use HTTPS hostnames matching the certificate SANs; restrict the firewall to authorized peers. The coordinator journals the exact proposal before vote solicitation, so interruption after vote locks cannot cause a competing proposal. Never copy live validator keys; transfer only model chunks and signed blocks. Mutual TLS is locally tested (including rejection without a client certificate), but physically independent multi-host quorum, leader election/view changes, and Byzantine availability remain unverified.

@@ -22,7 +22,9 @@ def submit(db,g,e):
     try:
         old=db.execute('SELECT digest,status FROM commands WHERE nonce=?',(n,)).fetchone()
         if old:
-            if old[0]!=d:raise ValueError('Different command already queued for nonce')
+            if old[0]!=d:
+                if old[1]!='rejected':raise ValueError('Different command already queued for nonce')
+                db.execute('UPDATE commands SET digest=?,event=?,status=\'pending\',receipt=NULL WHERE nonce=?',(d,canonical(e).decode(),n));old=(d,'pending')
             status=old[1]
         else:db.execute('INSERT INTO commands VALUES(?,?,?,?,NULL)',(n,d,canonical(e).decode(),'pending'));status='pending'
         db.commit();return {'nonce':n,'digest':d,'status':status}
@@ -41,15 +43,16 @@ def find_committed(g,peers,nonce):
                 if e['type']=='command' and e['command']['nonce']==nonce:return b
         except Exception:continue
     return None
-def step(db,g,peers):
+def step(db,g,peers,journal=None):
     row=db.execute("SELECT nonce,digest,event FROM commands WHERE status='pending' ORDER BY nonce LIMIT 1").fetchone()
-    if not row:return network_tick(g,peers)
+    if not row:return network_tick(g,peers,journal=journal)
     n,d,e=row;event=json.loads(e)
     b=find_committed(g,peers,n)
     if b is None:
         # A single caller owns coordinator submission; chain rejects invalid commands.
-        b=network_tick(g,peers,event)
+        b=network_tick(g,peers,event,journal=journal)
         if b is None:raise RuntimeError('Command did not commit')
+        if b['header']['event'].get('command',{}).get('nonce')!=n:return b
     status='confirmed' if hash_obj(b['header']['event'])==d else 'conflict'
     db.execute('UPDATE commands SET status=?,receipt=? WHERE nonce=?',(status,canonical(b).decode(),n));db.commit()
     return b
@@ -70,7 +73,7 @@ def main():
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             while True:
                 try:
-                    b=step(db,g,a.peers)
+                    b=step(db,g,a.peers,str(a.queue)+'.proposal')
                     if b is not None:print(json.dumps({'height':b['header']['height'],'id':block_id(b)}),flush=True)
                 except Exception as e:
                     # Keep durable pending command; explicit operator correction/reconciliation if invalid.

@@ -1,5 +1,6 @@
 """Consensus-bound model data availability: verified 4 MiB chunks, resumable peer transfer."""
 import argparse, hashlib, json, os, pathlib, urllib.request
+from transport import client
 CHUNK_BYTES=4*1024*1024
 MAX_MODEL_BYTES=128*1024**3
 
@@ -41,7 +42,7 @@ def read_chunk(path,m,i):
 
 def fetch_peer(peer,m,i,genesis_id):
     url=peer.rstrip('/')+'/weights/'+genesis_id+'/'+str(i)
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener=client(peer)
     with opener.open(url,timeout=45) as r:
         b=r.read(length(m,i)+1)
     check_chunk(m,i,b);return b

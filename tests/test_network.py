@@ -1,5 +1,5 @@
 import json,pathlib,socket,subprocess,sys,tempfile,time,unittest
-from chain import initialize,hash_obj
+from chain import initialize,hash_obj,durable_write,canonical
 from node import replicate,network_tick,rpc
 from pack import pack
 from weight_store import hydrate
@@ -25,7 +25,14 @@ class NetworkTest(unittest.TestCase):
                         receipt=hydrate(r/'replica-model',g['model_data'],hash_obj(g),[peers[0]])
                         self.assertEqual(receipt['sha256'],g['model']);self.assertEqual((r/'replica-model').read_bytes(),p.read_bytes())
                     start(i)
-                self.assertEqual(len(network_tick(g,peers)['votes']),4)
+                journal=r/'coordinator.proposal'
+                pending=rpc(peers[0],'/propose',{})
+                durable_write(journal,canonical(pending))
+                for peer in peers[:3]:rpc(peer,'/vote',pending)
+                # Simulated death after durable votes, before any commits.
+                recovered=network_tick(g,peers,journal=journal)
+                self.assertEqual(recovered['header'],pending);self.assertEqual(len(recovered['votes']),4)
+                self.assertFalse(journal.exists())
                 processes[3].terminate();processes[3].communicate(timeout=5);processes[3]=None
                 self.assertEqual(len(network_tick(g,peers)['votes']),3)
                 start(3)

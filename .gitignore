@@ -8,3 +8,12 @@ checkpoint/
 *.safetensors
 *.key
 chains/
+checkpoint*/
+*.vq.*
+*.download
+*.prefetch
+*.proposal
+*.journal.json
+*.lock
+network/
+data/
