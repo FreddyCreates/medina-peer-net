@@ -4,6 +4,9 @@
 #include <string.h>
 #include <limits.h>
 #include <float.h>
+#ifdef VQ_AVX2
+#include <immintrin.h>
+#endif
 
 typedef struct {const unsigned char *p; uint32_t r,c; size_t stride;} mat;
 typedef struct {const unsigned char *in,*post,*qn,*kn; mat q,k,v,o,g,u,d;} layer;
@@ -62,6 +65,25 @@ static float dot(const mat *a,uint32_t row,uint32_t bits,const float *in){
  const unsigned char *p=a->p+row*a->stride;uint32_t block=bits==8?36:20;float sum=0;
  for(uint32_t j=0;j<a->c;j+=32,p+=block){
   float lanes[8]={0};uint32_t width=a->c-j<32?a->c-j:32;const unsigned char *q=p+4;
+#ifdef VQ_AVX2
+  if(width==32){
+   __m256 acc=_mm256_setzero_ps();
+   __m128i lo,hi;
+   if(bits==8){lo=_mm_loadu_si128((const __m128i *)(const void *)q);hi=_mm_loadu_si128((const __m128i *)(const void *)(q+16));}
+   else{
+    __m128i bytes=_mm_loadu_si128((const __m128i *)(const void *)q), mask=_mm_set1_epi8(15), bias=_mm_set1_epi8(8);
+    __m128i a=_mm_sub_epi8(_mm_and_si128(bytes,mask),bias);
+    __m128i b=_mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(bytes,4),mask),bias);
+    lo=_mm_unpacklo_epi8(a,b);hi=_mm_unpackhi_epi8(a,b);
+   }
+   __m128i chunks[4]={lo,_mm_srli_si128(lo,8),hi,_mm_srli_si128(hi,8)};
+   for(uint32_t k=0;k<4;k++){
+    __m256 weights=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(chunks[k]));
+    acc=_mm256_add_ps(acc,_mm256_mul_ps(weights,_mm256_loadu_ps(in+j+8*k)));
+   }
+   _mm256_storeu_ps(lanes,acc);
+  }else
+#endif
   if(bits==8){for(uint32_t k=0;k<width;k++)lanes[k%8]+=(float)(q[k]<128?(int)q[k]:(int)q[k]-256)*in[j+k];}
   else{for(uint32_t k=0;k<width;k++)lanes[k%8]+=(float)(((q[k/2]>>((k%2)*4))&15)-8)*in[j+k];}
   float z=((lanes[0]+lanes[1])+(lanes[2]+lanes[3]))+((lanes[4]+lanes[5])+(lanes[6]+lanes[7]));sum+=f32(p)*z;

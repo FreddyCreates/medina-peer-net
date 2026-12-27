@@ -1,13 +1,15 @@
-import json, pathlib, struct, tempfile, unittest
+import json, pathlib, struct, tempfile, unittest, os
+from unittest.mock import patch
 import numpy as np
 from pack import layout, pack
 from runtime import Model, complete
 
-def fixture(root,bf16=False,tied=True):
+def fixture(root,bf16=False,tied=True,**overrides):
     c=dict(model_type='qwen3',architectures=['Qwen3ForCausalLM'],hidden_act='silu',
       hidden_size=12,intermediate_size=20,num_attention_heads=4,num_key_value_heads=2,head_dim=4,
       num_hidden_layers=2,vocab_size=19,max_position_embeddings=32,rms_norm_eps=1e-6,rope_theta=10000,
       tie_word_embeddings=tied,attention_bias=False)
+    c.update(overrides)
     root.mkdir(exist_ok=True);(root/'config.json').write_text(json.dumps(c));rng=np.random.default_rng(123)
     raw={};head={};off=0;parts=[]
     for name,shape in layout(c)[-1]:
@@ -70,6 +72,22 @@ class NativeTests(unittest.TestCase):
                         else:np.testing.assert_array_equal(got,baseline)
                 with Model(p,8) as m:
                     output=list(complete(m,tokens,3));self.assertEqual(len(output),3)
+    def test_avx2_bit_exact_full_blocks_and_tail(self):
+        from runtime import engine_path
+        with patch.dict(os.environ,{'MPN_ENGINE':'avx2'}):
+            try: engine=engine_path()
+            except ValueError as err: self.skipTest(str(err))
+            if not engine.exists():self.skipTest('make avx2 not run')
+        for bits,tied in ((4,True),(8,False)):
+            with self.subTest(bits=bits),tempfile.TemporaryDirectory() as td:
+                root=pathlib.Path(td);fixture(root/'src',tied=tied,hidden_size=48,
+                  intermediate_size=73,num_attention_heads=8,num_key_value_heads=2,head_dim=8)
+                p=root/'m';pack(root/'src',p,bits)
+                outputs=[]
+                for engine in ('scalar','avx2'):
+                    with patch.dict(os.environ,{'MPN_ENGINE':engine}),Model(p,8) as m:
+                        outputs.append(np.asarray([m.forward(t,7) for t in (2,3,7,1)],dtype=np.float32))
+                np.testing.assert_array_equal(outputs[0].view(np.uint32),outputs[1].view(np.uint32))
     def test_bounds_and_pause(self):
         with tempfile.TemporaryDirectory() as td:
             root=pathlib.Path(td);fixture(root/'src');p=root/'m';pack(root/'src',p,4)

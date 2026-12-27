@@ -17,3 +17,5 @@ checkpoint*/
 *.lock
 network/
 data/
+
+libvq-avx2.so

@@ -4,13 +4,13 @@ Genesis is trusted out of band. Fixed membership, durable one-vote locks; no vie
 import argparse, hashlib, json, os, pathlib, platform, sqlite3, subprocess, sys, time
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat,PrivateFormat,NoEncryption
-from runtime import Model, P, sha
+from runtime import engine_path, Model, P, sha
 from weight_store import build as build_weights, validate as validate_weights, check_file as check_weights
 import agents
 
 def canonical(x):return json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode()
 def hash_obj(x):return hashlib.sha256(canonical(x)).hexdigest()
-def engine():return {'sha256':sha(P/'libvq.so'),'machine':platform.machine(),'libc':list(platform.libc_ver())}
+def engine():return {'sha256':sha(engine_path()),'machine':platform.machine(),'libc':list(platform.libc_ver())}
 def public(key):return key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()
 def token_list(x):
     if not isinstance(x,list) or any(type(t)!=int or t<0 for t in x):raise ValueError('Token list')

@@ -151,3 +151,21 @@ The catalog pins Qwen3-8B, Qwen3-14B and Qwen3-32B source revisions; the convert
 ### Multi-host private transport
 
 Run validators on independent machines with a privately issued CA and unique TLS server/client identities. Bind a validator using `node.py serve ... --bind PRIVATE_IP --port 8600 --tls-ca ca.pem --tls-cert node.pem --tls-key node.key`. Plain HTTP is loopback-only. On the coordinator and weight hydration client, set `MPN_PEER_CA`, `MPN_PEER_CERT`, `MPN_PEER_KEY` to the appropriate CA, client certificate and private key files. Use HTTPS hostnames matching the certificate SANs; restrict the firewall to authorized peers. The coordinator journals the exact proposal before vote solicitation, so interruption after vote locks cannot cause a competing proposal. Never copy live validator keys; transfer only model chunks and signed blocks. Mutual TLS is locally tested (including rejection without a client certificate), but physically independent multi-host quorum, leader election/view changes, and Byzantine availability remain unverified.
+
+### Optional native AVX2 execution lane
+
+On Linux x86-64 with AVX2, `make avx2` builds the independent
+`libvq-avx2.so`. Set `MPN_ENGINE=avx2` for **every** process in a new
+private chain. The default remains scalar. The AVX2 kernel unpacks signed
+Q4/Q8 group-32 weights into eight FP32 lanes, preserves per-lane accumulation
+and final reduction order, and uses scalar tails. The regression checks
+bit-identical full logits across four tokens, both weight formats, tied and
+untied heads, and full plus partial blocks. It is a fixture test, not a real
+8B model certification. Do not switch engine binaries on an existing genesis:
+the actual selected library hash remains consensus-bound. No cross-machine
+consensus or 8B throughput guarantee is implied.
+
+Run `make avx2 && make test` to exercise both paths. The real 4B receipt
+remains historical evidence for its original certified runtime. Qwen 8B/14B/32B
+remain checkpoint targets until real weights are packed, independently executed
+and quorum replayed.

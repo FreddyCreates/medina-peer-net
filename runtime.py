@@ -1,5 +1,5 @@
 """Own native transformer core, Python host ABI. No external inference engine."""
-import argparse, ctypes as C, hashlib, json, mmap, pathlib, sys
+import argparse, ctypes as C, hashlib, json, mmap, pathlib, sys, os, platform
 P=pathlib.Path(__file__).resolve().parent
 def sha(path):
     h=hashlib.sha256()
@@ -7,8 +7,19 @@ def sha(path):
         for b in iter(lambda:f.read(4<<20),b''):h.update(b)
     return h.hexdigest()
 
+def engine_path():
+    name=os.environ.get('MPN_ENGINE','scalar')
+    if name=='scalar':return P/'libvq.so'
+    if name!='avx2':raise ValueError('Unknown MPN_ENGINE')
+    # Linux opt-in only; never execute an unsupported instruction.
+    if platform.machine() not in ('x86_64','amd64'):raise ValueError('AVX2 requires x86-64')
+    try:flags=[line.split(':',1)[1].split() for line in pathlib.Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('flags')]
+    except OSError:raise ValueError('Cannot verify CPU AVX2 support')
+    if not flags or not all('avx2' in row for row in flags):raise ValueError('CPU does not support AVX2')
+    return P/'libvq-avx2.so'
+
 def lib():
-    l=C.CDLL(str(P/'libvq.so'))
+    l=C.CDLL(str(engine_path()))
     for name,ret,args in [
         ('vq_open',C.c_void_p,[C.c_void_p,C.c_size_t]),('vq_close',None,[C.c_void_p]),
         ('vq_vocab',C.c_uint32,[C.c_void_p]),('vq_layers',C.c_uint32,[C.c_void_p]),
