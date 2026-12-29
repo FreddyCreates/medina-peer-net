@@ -190,3 +190,14 @@ a current-host/epoch resource ticket gates dispatch, and after handoff the
 new host can recover the exact original receipt without repeating the effect.
 See [integrated host continuity and resource protocol](docs/active-resource-integration.md)
 for the tested conservative unknown-state fence and remaining external-call race.
+
+### Optional finalized Solana authority admission
+
+The existing Active State capability gateway can be explicitly bound to
+the independent Solana agent account in `solana/`. A signed V3 grant,
+immutable program image and same-context finalized PDA, distinct local
+and chain epochs, exact checkpoint lineage and durable observed slot
+floor are required before scoped egress and receipt disclosure. A
+chain-bound journal cannot downgrade to local-only authority.
+See [configuration, protocol and verification](docs/solana-gateway-authority.md).
+No public deployment or real-money execution is implied.
