@@ -181,7 +181,7 @@ class Gateway:
             else:sa.Authority.local_only(db)
     def require_authority_mode(self,db):
         row=db.execute('SELECT mode,fingerprint FROM solana_authority WHERE id=1').fetchone()
-        need(row==('chain-bound',self.solana.fingerprint) if self.solana else row==('local-only',None),'gateway authority mode changed')
+        need(row==(sa.MODE,self.solana.fingerprint) if self.solana else row==('local-only',None),'gateway authority mode changed')
     @contextlib.contextmanager
     def db(self):
         db=sqlite3.connect(self.path,timeout=5);db.execute('PRAGMA journal_mode=WAL');db.execute('PRAGMA synchronous=FULL')
@@ -235,6 +235,12 @@ class Gateway:
         request_hash=hash_obj(r)
         def observe_solana():
             return self.solana.observe(g,self.db) if self.solana else None
+        def grant_current(db):
+            checked=time.time()
+            if self.active_namespace:
+                floor=db.execute('SELECT time_floor FROM lineage WHERE agent=?',(g['agent'],)).fetchone()
+                need(floor is not None,'unknown Active State agent');checked=max(checked,floor[0]/1000)
+            need(g['issued']<=checked<g['expires'],'grant expired before admission or disclosure')
         def active_scope(db,observation=None):
             self.require_authority_mode(db)
             if not self.active_namespace:return MAX_BODY,None
@@ -262,7 +268,7 @@ class Gateway:
             if not allowed:
                 # Commit observed chain high-water even when admission denied.
                 db.commit();raise Refused('agent deployment inactive')
-            scope_limit,chain_evidence=active_scope(db,observation)
+            grant_current(db);scope_limit,chain_evidence=active_scope(db,observation)
             record=ar.recorded(db,g['agent'],opid) if self.active_namespace else None
             if record:need(record[0]==gid,'logical operation belongs to another grant')
             old=db.execute('SELECT request_hash,state,receipt,body FROM operations WHERE grant_id=? AND id=?',(gid,opid)).fetchone()
@@ -292,7 +298,7 @@ class Gateway:
         try:
             observation=observe_solana()
             with self.db() as db:
-                db.execute('BEGIN IMMEDIATE');self.require_authority_mode(db)
+                db.execute('BEGIN IMMEDIATE');self.require_authority_mode(db);grant_current(db)
                 if self.active_namespace:
                     _,chain_evidence=active_scope(db,observation);need(not db.execute('SELECT 1 FROM revocations WHERE grant_id=?',(gid,)).fetchone() and int(time.time())<g['expires'],'grant no longer active')
                     active,_,_=self.admit_ledger(db,g);need(active,'agent no longer active')
@@ -318,7 +324,7 @@ class Gateway:
             allowed,_,_=self.admit_ledger(db,g)
             still_current=True
             if self.active_namespace:ar.observe_clock(db,g['agent'])
-            try:active_scope(db,observation)
+            try:grant_current(db);active_scope(db,observation)
             except ValueError:still_current=False
             if not still_current or not allowed or int(time.time())>=g['expires'] or db.execute('SELECT 1 FROM revocations WHERE grant_id=?',(gid,)).fetchone():
                 return {'state':'withheld','request_id':opid}

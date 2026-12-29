@@ -9,6 +9,8 @@ from active_state import canonical,digest,hex32,integer
 from software import unique_object
 
 DOMAIN='MEDINA/3:solana-active-compute-grant'
+MODE='chain-bound-v2'
+QUARANTINED='chain-quarantined-v2'
 SEED=b'mpn-agent-v1'
 LOADER='BPFLoader2111111111111111111111111111111111'
 UPGRADEABLE_LOADER='BPFLoaderUpgradeab1e11111111111111111111111'
@@ -16,6 +18,7 @@ ZERO=bytes(32)
 LIMIT=768*1024
 U=2**62
 MAX_FETCH_SECONDS=12
+MAX_CONTEXT_READS=4
 
 class AuthorityDenied(ValueError):pass
 def require(ok,message):
@@ -130,13 +133,72 @@ class Authority:
         number(b['chain_epoch'],1);number(b['local_epoch'],1)
         return b
     def setup(self,db):
+        # Bootstrap-only DDL. The promotion, legacy payload preservation and
+        # durable old-binary write guards below share one write transaction.
         db.executescript("""CREATE TABLE IF NOT EXISTS solana_authority(id INTEGER PRIMARY KEY CHECK(id=1),mode TEXT NOT NULL,fingerprint TEXT,slot INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS solana_observations(pda TEXT PRIMARY KEY,context_slot INTEGER NOT NULL,state BLOB NOT NULL);""")
-        row=db.execute('SELECT mode,fingerprint FROM solana_authority WHERE id=1').fetchone()
-        if not row:db.execute("INSERT INTO solana_authority VALUES(1,'chain-bound',?,0)",(self.fingerprint,))
-        elif row==('local-only',None):
-            db.execute("UPDATE solana_authority SET mode='chain-bound',fingerprint=? WHERE id=1",(self.fingerprint,))
-        else:require(row==('chain-bound',self.fingerprint),'Solana authority configuration changed; migration required')
+        CREATE TABLE IF NOT EXISTS solana_observations(pda TEXT PRIMARY KEY,context_slot INTEGER NOT NULL,state BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS solana_authority_fault(id INTEGER PRIMARY KEY CHECK(id=1),pda TEXT NOT NULL,slot INTEGER NOT NULL,reason TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS solana_withheld_legacy(grant_id TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,receipt BLOB NOT NULL,PRIMARY KEY(grant_id,id));""")
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            row=db.execute('SELECT mode,fingerprint FROM solana_authority WHERE id=1').fetchone()
+            require(not row or row in (('local-only',None),('chain-bound',self.fingerprint),(MODE,self.fingerprint),(QUARANTINED,self.fingerprint)),'Solana authority configuration changed; migration required')
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operations'").fetchone():
+                self.guard_legacy_journal(db)
+            mode=QUARANTINED if db.execute('SELECT 1 FROM solana_authority_fault WHERE id=1').fetchone() or (row and row[0]==QUARANTINED) else MODE
+            if not row:db.execute("INSERT INTO solana_authority VALUES(1,?,?,0)",(mode,self.fingerprint))
+            else:db.execute("UPDATE solana_authority SET mode=?,fingerprint=? WHERE id=1",(mode,self.fingerprint))
+            db.commit()
+        except BaseException:db.rollback();raise
+    def guard_legacy_journal(self,db):
+        # Old binaries have no mode pin. Block new MEDINA/1-2 reservations
+        # with database-resident guards; preserve historical payloads in
+        # a separate owner-only archive not read by older gateway code.
+        # A live pre-upgrade writer must still be stopped before promotion.
+        require(db.in_transaction,'promotion transaction required')
+        legacy="""FROM operations o LEFT JOIN grants g ON g.id=o.grant_id WHERE
+            COALESCE(json_extract(CAST(g.grant AS TEXT),'$.domain'),'') != ?"""
+        require(not db.execute("SELECT 1 "+legacy+" AND o.state='pending'",(DOMAIN,)).fetchone(),
+                'unresolved legacy operation; promotion denied')
+        for gid,ident,body,receipt in db.execute("SELECT o.grant_id,o.id,o.body,o.receipt "+legacy+" AND o.body IS NOT NULL",(DOMAIN,)).fetchall():
+            require(type(body)==bytes and receipt is not None,'invalid legacy payload')
+            rec=json.loads(receipt,object_pairs_hook=unique_object)
+            require(hashlib.sha256(body).hexdigest()==rec.get('body_sha256'),'legacy payload integrity mismatch')
+            db.execute('INSERT OR IGNORE INTO solana_withheld_legacy VALUES(?,?,?,?)',(gid,ident,body,receipt))
+            saved=db.execute('SELECT body,receipt FROM solana_withheld_legacy WHERE grant_id=? AND id=?',(gid,ident)).fetchone()
+            require(saved==(body,receipt),'legacy payload archive mismatch')
+            db.execute('UPDATE operations SET body=NULL WHERE grant_id=? AND id=?',(gid,ident))
+        db.execute("""CREATE TRIGGER IF NOT EXISTS solana_legacy_grant_insert_guard BEFORE INSERT ON grants
+           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2') AND
+             COALESCE(json_extract(CAST(NEW.grant AS TEXT),'$.domain'),'')!='MEDINA/3:solana-active-compute-grant'
+           BEGIN SELECT RAISE(ABORT,'chain-bound journal refuses legacy grants'); END""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS solana_legacy_operation_insert_guard BEFORE INSERT ON operations
+           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2') AND
+             COALESCE((SELECT json_extract(CAST(grant AS TEXT),'$.domain') FROM grants WHERE id=NEW.grant_id),'')!='MEDINA/3:solana-active-compute-grant'
+           BEGIN SELECT RAISE(ABORT,'chain-bound journal refuses legacy operations'); END""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS solana_legacy_operation_update_guard BEFORE UPDATE OF state,receipt,body ON operations
+           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2') AND
+             COALESCE((SELECT json_extract(CAST(grant AS TEXT),'$.domain') FROM grants WHERE id=OLD.grant_id),'')!='MEDINA/3:solana-active-compute-grant'
+             AND NOT(NEW.state=OLD.state AND NEW.receipt IS OLD.receipt AND NEW.body IS NULL)
+           BEGIN SELECT RAISE(ABORT,'chain-bound journal refuses legacy operation mutation'); END""")
+    def trusted_floor(self,db):
+        mode,fp,slot=db.execute('SELECT mode,fingerprint,slot FROM solana_authority WHERE id=1').fetchone()
+        require(mode!=QUARANTINED and not db.execute('SELECT 1 FROM solana_authority_fault WHERE id=1').fetchone(),'Solana observer quarantined')
+        require((mode,fp)==(MODE,self.fingerprint),'Solana authority mode changed')
+        return slot
+    def persist_floor(self,db_factory,slot):
+        with db_factory() as db:
+            db.execute('BEGIN IMMEDIATE')
+            require(slot>=self.trusted_floor(db),'superseded finalized slot')
+            db.execute('UPDATE solana_authority SET slot=? WHERE id=1',(slot,))
+    def fresh_finalized(self,db_factory,slot,clock,deadline):
+        # Only independently checked getSlot observations with a fresh
+        # block time and exact genesis advance the global durable floor.
+        blocktime=number(self.rpc('getBlockTime',[slot],deadline))
+        require(-5<=max(time.time(),clock[0]/1000)-blocktime<=self.config['max_age_seconds'],'stale or future finalized block time')
+        require(self.rpc('getGenesisHash',[],deadline)==self.config['genesis_hash'],'Solana network changed')
+        self.persist_floor(db_factory,slot)
+        return blocktime
     @staticmethod
     def local_only(db):
         db.execute("""CREATE TABLE IF NOT EXISTS solana_authority(id INTEGER PRIMARY KEY CHECK(id=1),mode TEXT NOT NULL,fingerprint TEXT,slot INTEGER NOT NULL DEFAULT 0)""")
@@ -178,52 +240,56 @@ class Authority:
     def observe(self,g,db_factory):
         b=self.validate_binding(g)
         with db_factory() as db:
-            mode,fp,floor=db.execute('SELECT mode,fingerprint,slot FROM solana_authority WHERE id=1').fetchone()
-            require((mode,fp)==('chain-bound',self.fingerprint),'Solana authority mode changed')
+            floor=self.trusted_floor(db)
             clock=db.execute('SELECT time_floor FROM lineage WHERE agent=?',(g['agent'],)).fetchone()
             require(clock is not None,'unknown Active State agent')
-        start=time.monotonic();deadline=start+MAX_FETCH_SECONDS
+        deadline=time.monotonic()+MAX_FETCH_SECONDS
         require(self.rpc('getGenesisHash',[],deadline)==self.config['genesis_hash'],'Solana network mismatch')
         before=number(self.rpc('getSlot',[{'commitment':'finalized'}],deadline))
         require(before>=floor,'stale finalized RPC slot')
-        before_time=number(self.rpc('getBlockTime',[before],deadline))
-        require(-5<=max(time.time(),clock[0]/1000)-before_time<=self.config['max_age_seconds'],'stale or future finalized block time')
-        # A credible newer finalized slot is durable even when the subsequent
-        # program/PDA read is malformed or absent. Never reopen an older view.
-        with db_factory() as db:
-            db.execute('BEGIN IMMEDIATE')
-            mode,fp,known=db.execute('SELECT mode,fingerprint,slot FROM solana_authority WHERE id=1').fetchone()
-            require((mode,fp)==('chain-bound',self.fingerprint) and before>=known,'superseded finalized slot')
-            db.execute('UPDATE solana_authority SET slot=? WHERE id=1',(before,))
-        result=self.rpc('getMultipleAccounts',[[b['program'],str(programdata_address(b['program'])),b['pda']],
-            {'commitment':'finalized','encoding':'base64','minContextSlot':max(before,floor)}],deadline)
-        require(type(result)==dict and type(result.get('context'))==dict,'missing finalized context')
-        slot=number(result['context'].get('slot'));require(slot>=max(before,floor),'stale finalized account context')
+        self.fresh_finalized(db_factory,before,clock,deadline)
+        minimum=before
+        for _ in range(MAX_CONTEXT_READS):
+            result=self.rpc('getMultipleAccounts',[[b['program'],str(programdata_address(b['program'])),b['pda']],
+                {'commitment':'finalized','encoding':'base64','minContextSlot':minimum}],deadline)
+            # A credible newer finalized slot remains a floor even if
+            # the account response is malformed, missing or contradictory.
+            latest=number(self.rpc('getSlot',[{'commitment':'finalized'}],deadline))
+            require(latest>=minimum,'stale finalized RPC slot')
+            blocktime=self.fresh_finalized(db_factory,latest,clock,deadline)
+            require(type(result)==dict and type(result.get('context'))==dict,'missing finalized context')
+            slot=number(result['context'].get('slot'));require(slot>=minimum,'stale finalized account context')
+            require(latest>=slot and latest-slot<=self.config['max_lag_slots'],'stale finalized account snapshot')
+            if latest==slot:break
+            # Never admit bytes from a known older state. The configured
+            # lag is a bounded catch-up budget, not stale-read authority.
+            minimum=latest
+        else:raise AuthorityDenied('finalized account snapshot did not catch up')
         values=result.get('value');require(type(values)==list and len(values)==3 and type(values[0])==dict and type(values[2])==dict,'Solana program or agent account unknown')
         program,programdata,agent=values
         require(hashlib.sha256(program_image(program,programdata,self.config,slot)).hexdigest()==self.config['program_sha256'],'Solana program binary mismatch')
         state=decode_state(agent,self.config,b);require(state['commit_slot']<=slot,'future commit slot')
-        latest=number(self.rpc('getSlot',[{'commitment':'finalized'}],deadline));require(latest>=slot and latest-slot<=self.config['max_lag_slots'],'stale finalized account snapshot')
-        blocktime=number(self.rpc('getBlockTime',[slot],deadline))
-        require(-5<=max(time.time(),clock[0]/1000)-blocktime<=self.config['max_age_seconds'],'stale or future finalized block time')
-        require(self.rpc('getGenesisHash',[],deadline)==self.config['genesis_hash'],'Solana network changed')
         snapshot={'pda':b['pda'],'context_slot':slot,'latest_slot':latest,'state':state,'obtained':time.monotonic(),'blocktime':blocktime}
-        # Commit a valid revoked/rotated state before evaluating caller authorization.
+        contradiction=None
         with db_factory() as db:
             db.execute('BEGIN IMMEDIATE')
-            mode,fp,known=db.execute('SELECT mode,fingerprint,slot FROM solana_authority WHERE id=1').fetchone()
-            require((mode,fp)==('chain-bound',self.fingerprint) and slot>=known,'superseded finalized observation')
+            require(slot==self.trusted_floor(db),'superseded finalized observation')
             old=db.execute('SELECT context_slot,state FROM solana_observations WHERE pda=?',(b['pda'],)).fetchone()
             if old:
                 prev=json.loads(old[1])
-                require(slot>=old[0] and (slot!=old[0] or prev==state),'Solana finalized context equivocation')
-                require(state['epoch']>=prev['epoch'] and state['sequence']>=prev['sequence'] and state['commit_slot']>=prev['commit_slot'],'Solana authority rollback')
-                if state['epoch']==prev['epoch']:require((state['delegate'],state['expiry'])==(prev['delegate'],prev['expiry']),'Solana lease changed without epoch')
-                if state['sequence']==prev['sequence']:
-                    require(all(state[k]==prev[k] for k in ('root','previous','receipt','commit_slot')),'Solana checkpoint changed without sequence')
-                elif state['sequence']==prev['sequence']+1:require(state['previous']==prev['root'],'Solana checkpoint parent regression')
-            db.execute('UPDATE solana_authority SET slot=? WHERE id=1',(latest,))
-            db.execute('INSERT INTO solana_observations VALUES(?,?,?) ON CONFLICT(pda) DO UPDATE SET context_slot=excluded.context_slot,state=excluded.state',(b['pda'],slot,canonical(state)))
+                if slot<old[0] or (slot==old[0] and prev!=state):contradiction='Solana finalized context equivocation'
+                elif not (state['epoch']>=prev['epoch'] and state['sequence']>=prev['sequence'] and state['commit_slot']>=prev['commit_slot']):contradiction='Solana authority rollback'
+                elif state['epoch']==prev['epoch'] and (state['delegate'],state['expiry'])!=(prev['delegate'],prev['expiry']):contradiction='Solana lease changed without epoch'
+                elif state['sequence']==prev['sequence'] and any(state[k]!=prev[k] for k in ('root','previous','receipt','commit_slot')):contradiction='Solana checkpoint changed without sequence'
+                elif state['sequence']==prev['sequence']+1 and state['previous']!=prev['root']:contradiction='Solana checkpoint parent regression'
+            if contradiction:
+                # Valid-shaped, pinned-program finalized state contradicting
+                # a previous accepted observation is not a transient retry.
+                db.execute('INSERT OR IGNORE INTO solana_authority_fault VALUES(1,?,?,?)',(b['pda'],slot,contradiction))
+                db.execute('UPDATE solana_authority SET mode=? WHERE id=1',(QUARANTINED,))
+            else:
+                db.execute('INSERT INTO solana_observations VALUES(?,?,?) ON CONFLICT(pda) DO UPDATE SET context_slot=excluded.context_slot,state=excluded.state',(b['pda'],slot,canonical(state)))
+        if contradiction:raise AuthorityDenied(contradiction+'; observer quarantined')
         return snapshot
     def admit(self,db,g,r,ticket,snapshot):
         require(db.in_transaction and type(ticket)==dict,'Solana admission transaction required')
@@ -231,9 +297,9 @@ class Authority:
         clock=db.execute('SELECT time_floor FROM lineage WHERE agent=?',(g['agent'],)).fetchone();require(clock is not None,'unknown Active State agent')
         require(snapshot['pda']==b['pda'] and time.monotonic()-snapshot['obtained']<=3 and
           -5<=max(time.time(),clock[0]/1000)-snapshot['blocktime']<=self.config['max_age_seconds'],'Solana observation expired')
-        mode,fp,slot=db.execute('SELECT mode,fingerprint,slot FROM solana_authority WHERE id=1').fetchone()
+        slot=self.trusted_floor(db)
         obs=db.execute('SELECT context_slot,state FROM solana_observations WHERE pda=?',(b['pda'],)).fetchone()
-        require((mode,fp,slot)==('chain-bound',self.fingerprint,snapshot['latest_slot']) and obs==(snapshot['context_slot'],canonical(s)),'Solana observation superseded')
+        require(slot==snapshot['latest_slot']==snapshot['context_slot'] and obs==(snapshot['context_slot'],canonical(s)),'Solana observation superseded')
         require(r['epoch']==ticket['epoch']==b['local_epoch'] and s['epoch']==b['chain_epoch'] and
           r['host']==ticket['host']==s['delegate']==bytes(pubkey(g['delegate'])).hex() and s['delegate']!='0'*64 and
           snapshot['latest_slot']<s['expiry'],'Solana delegate, epoch or lease no longer active')

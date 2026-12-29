@@ -24,7 +24,7 @@ Provide a JSON configuration file with all of these fields:
 | `program_sha256` | SHA-256 of the exact immutable executable ELF bytes |
 | `owner` | Solana public key corresponding to the existing VQCHAIN/3 genesis Ed25519 authority |
 | `max_age_seconds` | Maximum finalized block-time age, 5–120 seconds |
-| `max_lag_slots` | Maximum finalized context to latest-slot lag, 0–32 slots |
+| `max_lag_slots` | Maximum catch-up lag, 0–32 slots; no stale-context admission |
 
 Launch the original controller-owned loopback gateway using
 `--active-namespace <existing namespace> --solana-authority-config <config.json>`.
@@ -36,12 +36,20 @@ using normal TLS hostname verification; a loopback observer must be
 under the operator's exclusive trusted control. The RPC is not a
 trustless Solana light client.
 
-Once an explicitly configured chain-bound mode is stored in the SQLite
-journal, opening it as MEDINA/1 or MEDINA/2 is refused. Any subsequent
-configuration fingerprint change is also refused; a future reviewed
-migration must preserve prior authority/slot evidence. Existing code
-that predates this schema does not enforce the pin: stop older binaries
-before using the upgraded journal. MEDINA/1 and MEDINA/2 remain
+The chain-bound journal now stores a versioned authority mode
+`chain-bound-v2`. It refuses MEDINA/1 and MEDINA/2, plus the exact earlier
+chain-aware binary which only knows the unversioned mode. Configuration
+fingerprint changes remain denied. A promotion refuses unresolved old
+local-only operations. Existing committed legacy payload bytes and original
+receipts move into a private archival table, are verified against the
+receipt body hash, and are withheld from the old gateway read path.
+Persistent SQLite triggers refuse old MEDINA/1–2 grant/operation writes
+after promotion. Committed MEDINA/3 receipts remain recoverable with valid
+current authority. Stop all old processes before promotion: an already
+admitted old operation or in-memory response cannot be fenced by a newer
+local database trigger. This is not protection against a privileged database
+operator or restoring a pre-migration DB snapshot. No public archive-reading
+endpoint is added. MEDINA/1 and MEDINA/2 remain
 explicitly local-only on journals that have not opted into chain
 authority; no legacy local grant is accepted by the chain-bound mode.
 A health response reports its configured admission mode, not RPC
@@ -98,10 +106,16 @@ or receipt disclosure:
    immutable Loader v2 direct ELF, or Loader v3's canonical Program and
    ProgramData accounts only when the actual upgrade authority Option
    is **None**, not a zero-valued Some key. A mutable program is denied.
-3. Verify the latest finalized slot, block time, genesis again and
-   exact account invariants. Persist complete account state and context
-   while rejecting decreasing epoch/sequence/commit slot or changes
-   without the corresponding epoch/sequence. The observation must
+3. Independently check the latest finalized slot, block time and
+   genesis again, and durably advance that credible slot floor before
+   interpreting the account response (even if it is later rejected).
+   If account context lags a known finalized slot, repeat the read at the
+   newer minimum context within the bounded attempt/time/lag budget.
+   Admission requires exact latest/context equality; no known older account
+   state authorizes disclosure. Persist the complete state and context.
+   A valid-shaped, pinned-program finalized contradiction (same-context
+   equivocation or rollback/illegal epoch or sequence change) creates a
+   durable observer quarantine mode, not an automatically retryable error. The observation must
    still be current when the same SQLite journal admits work; a newer
    concurrent observation supersedes an older one. If the program
    advanced multiple checkpoints between observations, the adapter
@@ -110,7 +124,9 @@ or receipt disclosure:
 4. Recheck the existing signed VQCHAIN ledger, owner grant quota,
    resource ticket, revocations, actual local lease and checkpoint,
    and exact chain/owner/worker binding before the atomic reservation.
-   No RPC call is held under the SQLite write lock.
+   No RPC call is held under the SQLite write lock. Recheck the owner
+   grant expiration against the actual current time and observed local
+   monotonic time floor before both reservation and receipt disclosure.
 5. After reservation obtain another fresh chain snapshot and recheck
    local authorization immediately before calling the existing scoped
    transport. A refused/unavailable recheck keeps the durable operation
@@ -199,3 +215,32 @@ this gateway pass.
   local-validator lifecycle tests remain separate evidence. No production
   RPC, on-chain deployment, wallet, token, or external network action
   was performed in this gateway pass.
+
+
+## Independent hardening review
+
+The adversarial regression independently reproduced five defects against the
+previous integration: accepted account context behind a known newer finalized
+slot, loss of that durable floor after a malformed account read, a coherent
+same-context contradiction followed by successful old-state reuse, receipt
+disclosure after grant expiry during a delayed RPC, and legacy rollback
+disclosure. The additional independent tests use a controlled loopback RPC,
+two separate Python processes sharing the same journal, and exact earlier
+public source copies where explicitly supplied. They verify no old-snapshot
+admission after a newer process commits, exact context catch-up, fault quarantine
+across restart, expiry denial, pending-intent promotion denial, versioned
+authority mode rejection by the exact previous chain-aware process, exact
+preservation of valid chain receipts and preserved-but-withheld legacy bytes.
+The archived payload remains subject to private local filesystem security;
+it is not an encrypted vault and is not served by the gateway.
+
+```sh
+# Optional exact public source paths from prior reviews (never production data):
+MPN_AUDIT_LEGACY_SOURCE=/path/to/a48a55e-checkout MPN_AUDIT_PREV_CHAIN_SOURCE=/path/to/29d0fbba-checkout python -m unittest discover -s tests -p test_solana_independent_audit.py -v
+```
+
+No standalone API may clear a quarantine. An operator must independently
+investigate the configured observer and arrange a reviewed recovery before
+resuming. No guarantee is made against a malicious configured RPC that
+consistently lies, an old process already holding in-memory data, an
+unobserved newer chain head, or a rollback of the entire database snapshot.

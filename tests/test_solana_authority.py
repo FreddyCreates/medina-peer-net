@@ -1,6 +1,6 @@
 """Fast schema and loader/authority boundary tests, no RPC or keys."""
 import base64,hashlib,importlib.util,sqlite3,struct,unittest
-from solana_authority import Authority,AuthorityDenied,LOADER,UPGRADEABLE_LOADER,programdata_address,program_image,stable_id,address,decode_state
+from solana_authority import Authority,AuthorityDenied,MODE,LOADER,UPGRADEABLE_LOADER,programdata_address,program_image,stable_id,address,decode_state
 
 @unittest.skipUnless(importlib.util.find_spec('solders'),'optional pinned Solana gateway SDK')
 class AuthoritySchema(unittest.TestCase):
@@ -37,7 +37,7 @@ class AuthoritySchema(unittest.TestCase):
         db=sqlite3.connect(':memory:')
         try:
             Authority.local_only(db);a.setup(db);a.setup(db)
-            self.assertEqual(db.execute('SELECT mode,fingerprint FROM solana_authority').fetchone(),('chain-bound',a.fingerprint))
+            self.assertEqual(db.execute('SELECT mode,fingerprint FROM solana_authority').fetchone(),(MODE,a.fingerprint))
             with self.assertRaises(AuthorityDenied):Authority.local_only(db)
             alt=Authority({**self.cfg,'max_lag_slots':7},bytes(self.owner).hex())
             with self.assertRaises(AuthorityDenied):alt.setup(db)
