@@ -169,3 +169,35 @@ Run `make avx2 && make test` to exercise both paths. The real 4B receipt
 remains historical evidence for its original certified runtime. Qwen 8B/14B/32B
 remain checkpoint targets until real weights are packed, independently executed
 and quorum replayed.
+
+### Optional scoped agent resource gateway
+
+`compute_gateway.py` provides an opt-in, loopback-only active resource namespace
+for a VQCHAIN/3 agent: owner-signed short-lived contracts, delegated exact
+request signatures, a public-HTTPS allowlist, governed vLaptop screen observation,
+and durable fenced receipts. It accepts the existing Coffer Solana wallet
+message-signature format offline without custody access. See
+[the protocol and verification boundaries](docs/compute-gateway.md).
+It does not activate public Internet, Solana on-chain execution, hosted Capsula
+workers, native desktop control, or financial actions.
+
+### Integrated Active State resource continuity
+
+The Active State continuity kernel, existing native VQCHAIN, and scoped
+resource gateway now share an opt-in single-journal admission boundary.
+An owner-signed active resource grant names the logical agent's namespace;
+a current-host/epoch resource ticket gates dispatch, and after handoff the
+new host can recover the exact original receipt without repeating the effect.
+See [integrated host continuity and resource protocol](docs/active-resource-integration.md)
+for the tested conservative unknown-state fence and remaining external-call race.
+
+### Optional finalized Solana authority admission
+
+The existing Active State capability gateway can be explicitly bound to
+the independent Solana agent account in `solana/`. A signed V3 grant,
+immutable program image and same-context finalized PDA, distinct local
+and chain epochs, exact checkpoint lineage and durable observed slot
+floor are required before scoped egress and receipt disclosure. A
+chain-bound journal cannot downgrade to local-only authority.
+See [configuration, protocol and verification](docs/solana-gateway-authority.md).
+No public deployment or real-money execution is implied.
