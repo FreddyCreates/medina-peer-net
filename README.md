@@ -169,3 +169,14 @@ Run `make avx2 && make test` to exercise both paths. The real 4B receipt
 remains historical evidence for its original certified runtime. Qwen 8B/14B/32B
 remain checkpoint targets until real weights are packed, independently executed
 and quorum replayed.
+
+### Optional scoped agent resource gateway
+
+`compute_gateway.py` provides an opt-in, loopback-only active resource namespace
+for a VQCHAIN/3 agent: owner-signed short-lived contracts, delegated exact
+request signatures, a public-HTTPS allowlist, governed vLaptop screen observation,
+and durable fenced receipts. It accepts the existing Coffer Solana wallet
+message-signature format offline without custody access. See
+[the protocol and verification boundaries](docs/compute-gateway.md).
+It does not activate public Internet, Solana on-chain execution, hosted Capsula
+workers, native desktop control, or financial actions.
