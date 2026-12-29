@@ -37,8 +37,8 @@ under the operator's exclusive trusted control. The RPC is not a
 trustless Solana light client.
 
 The chain-bound journal now stores a versioned authority mode
-`chain-bound-v2`. It refuses MEDINA/1 and MEDINA/2, plus the exact earlier
-chain-aware binary which only knows the unversioned mode. Configuration
+`chain-bound-v3`. It refuses MEDINA/1 and MEDINA/2, plus the exact earlier
+chain-aware binaries which know only the unversioned or v2 mode. Configuration
 fingerprint changes remain denied. A promotion refuses unresolved old
 local-only operations. Existing committed legacy payload bytes and original
 receipts move into a private archival table, are verified against the
@@ -143,12 +143,11 @@ The final snapshot and external provider effect cannot be one atomic
 Solana transaction. A revocation can race an already admitted outbound
 operation after the last check. No universal exactly-once Internet
 effect, cross-host DB consensus or correctness proof is claimed. The
-local uncertain fence is intentionally conservative. A chain-bound
-receipt is readable only within the same signed current Solana/local
-lease. Old payloads are retained but withheld across handoff;
-releasing them to a different host requires a future explicit
-owner-authorized receipt-recovery protocol, not a silent local-only
-fallback. The pre-existing MEDINA/2 local-only recovery path is unchanged.
+local uncertain fence is intentionally conservative. An ordinary chain-bound
+grant permits receipt reading only within the same signed current Solana/local
+lease. Old payloads are retained but withheld across handoff. Explicit narrow
+owner authorization is required for the separate receipt recovery path below.
+The pre-existing MEDINA/2 local-only recovery path is unchanged.
 
 The implementation reads standard finalized Solana data from a
 configured observer, not validator quorum proofs. A provider that
@@ -244,3 +243,56 @@ investigate the configured observer and arrange a reviewed recovery before
 resuming. No guarantee is made against a malicious configured RPC that
 consistently lies, an old process already holding in-memory data, an
 unobserved newer chain head, or a rollback of the entire database snapshot.
+
+
+## Explicit cross-epoch terminal receipt recovery
+
+The controller-only `POST /v1/recover` route accepts signed owner authorization
+for one previously committed MEDINA/3 operation. No regular grant transfers
+authority across a handoff. The operator constructs authorization from exact
+private journal evidence; there is no new endpoint to list prior receipt
+payloads or signatures, no signing key in the gateway, no dispatch on recovery,
+and no ability to recover legacy archive records or uncertain operations.
+
+The owner authorization uses canonical JSON under the distinct
+MEDINA/4:receipt-recovery domain. It binds namespace, genesis, stable agent,
+tenant, deployment, route, original operation/grant/request/receipt/body
+digests, original host and both original epochs, the new signed grant digest,
+specific recipient key and both current epochs, exact receipt-only ticket
+digest, unique nonce, and bounded validity. The recipient independently signs
+the authorization digest under the recovery-request domain. A fresh
+finalized observation and exact current local checkpoint/lease/delegation
+authorize disclosure; old owner grant revocation neither authorizes the
+old worker nor erases the retained terminal evidence. Revoking the recipient
+grant or ticket stops future disclosures.
+
+SQLite commits the signed pair and deterministic recovery receipt atomically
+before returning any bytes. One prior operation and nonce identify that exact
+authorization. Same authorization retries return the same original receipt,
+payload and recovery receipt only while the recipient remains current.
+Different recipient, ticket, nonce or authorization does not supersede the
+consumed record. The gateway never re-dispatches the original provider effect
+or refills a budget. This is one-shot transfer of retained evidence, not a
+cross-epoch delegate grant or a universal externally atomic transaction.
+
+The v3 database mode upgrade retains v2 local journal and archive bytes and
+preserves quarantine. The exact preceding v2 binary cannot reopen it.
+Stop old gateway processes before migration; privileged disk access,
+snapshot rollback, already-returned payloads, an unobserved chain change
+after the last finalized observation, and a fully malicious trusted RPC
+remain outside the guarantee. Recovery receipts are private local evidence,
+not independently server-signed Solana settlement proofs.
+
+The real local SBF lifecycle also exercises two independently signed workers:
+a first admitted controlled HTTP effect is retained when finalized revocation
+withholds its response; a fresh grant alone cannot retrieve it. The exact
+owner recovery authorization is consumed, the actual gateway is killed after
+database commit but before response, and the restarted gateway returns the
+same terminal evidence without additional transport. Negative tests cover
+wrong owner/recipient/namespace/evidence, new ticket or nonce, expiry,
+recipient revocation, stale local epoch, quarantine, uncertain records,
+corrupted recovery receipt, and reassignment to a newly authorized later recipient.
+Additional controlled tests and previous-v2 migration use
+`MPN_AUDIT_PREV_V2_SOURCE=/path/to/66a53d09-checkout` alongside the
+older fixture paths above. Separate processes share one local machine/journal;
+physical distributed hosting or live-provider certification is not claimed.

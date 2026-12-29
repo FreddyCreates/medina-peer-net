@@ -19,7 +19,10 @@ from compute_gateway import active_invocation,b58encode
 spec=json.loads(pathlib.Path(sys.argv[1]).read_bytes())
 key=Ed25519PrivateKey.from_private_bytes(pathlib.Path(sys.argv[2]).read_bytes())
 ticket=spec['ticket'];grant=spec['grant'];msg=active_invocation(hash_obj(grant['grant']),spec['mode'],ticket['op_id'],ticket)
-body={'grant':grant,'ticket':ticket,'request':{'request':msg,'signature':b58encode(key.sign(canonical(msg)))}}
+if spec['mode']=='recover':
+ auth=spec['authorization'];msg={'domain':'MEDINA/4:receipt-recovery-request','authorization':hash_obj(auth['recovery'])}
+ body={'grant':grant,'ticket':ticket,'authorization':auth,'request':{'request':msg,'signature':b58encode(key.sign(canonical(msg)))}}
+else:body={'grant':grant,'ticket':ticket,'request':{'request':msg,'signature':b58encode(key.sign(canonical(msg)))}}
 try:
  r=urllib.request.Request(sys.argv[3],data=canonical(body),headers={'Content-Type':'application/json'})
  with urllib.request.urlopen(r,timeout=14) as response: print(json.dumps({'http':response.status,'body':json.load(response)}),flush=True)
@@ -56,11 +59,11 @@ class Combined(unittest.TestCase):
         return signed(self.f.owner,'grant',msg)
     def ticket(self,g,who,op_id,mode,limit=1024):
         return delegate(self.active,'builder',public(who),self.epoch,hash_obj(g['grant']),hash_obj(self.route),op_id,mode,limit,55000)
-    def worker(self,g,t,who,mode):
+    def worker(self,g,t,who,mode,authorization=None):
         idx=len(self.workers);spec=self.r/f'spec{idx}.json';key=self.r/f'worker{idx}.key'
-        spec.write_bytes(canonical({'grant':g,'ticket':t,'mode':mode}))
+        spec.write_bytes(canonical({'grant':g,'ticket':t,'mode':mode,'authorization':authorization}))
         with os.fdopen(os.open(key,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:f.write(who.private_bytes(Encoding.Raw,PrivateFormat.Raw,NoEncryption()))
-        p=subprocess.Popen([sys.executable,'-c',WORKER,str(spec),str(key),self.url],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        p=subprocess.Popen([sys.executable,'-c',WORKER,str(spec),str(key),self.url.replace('/v1/compute','/v1/recover') if mode=='recover' else self.url],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         self.workers.append(p);return p
     def result(self,p):
         out,err=p.communicate(timeout=15);self.assertEqual(p.returncode,0,err);return json.loads(out)

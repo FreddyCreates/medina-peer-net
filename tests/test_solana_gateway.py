@@ -186,7 +186,77 @@ class SolanaGateway(unittest.TestCase):
             transact([lease(2,b)])
             self.assertEqual(run(g1,f.b,'first','receipt')['http'],403)
             bad=grant(f.b,'wrong-epoch',2);self.assertEqual(run(bad,f.b,'wrong-epoch')['http'],403)
-            g2=grant(f.b,'chain-second',3);good=run(g2,f.b,'second')
+            g2=grant(f.b,'chain-second',3)
+            # Current ordinary grant cannot recover a different grant's
+            # previous receipt; separate owner authorization is required.
+            self.assertEqual(run(g2,f.b,'first','receipt')['http'],403)
+            self.assertEqual(run(g2,f.b,'first','execute')['http'],403)
+            self.assertEqual(len(f.hits),1)
+            ticket=f.ticket(g2,f.b,'first','receipt')
+            with sqlite3.connect(f.db) as db:
+                old_request,old_state,raw_rec,raw_body=db.execute("SELECT request_hash,state,receipt,body FROM operations WHERE id='first'").fetchone()
+            self.assertEqual(old_state,'committed')
+            rec=json.loads(raw_rec);now=int(time.time())
+            auth={'domain':'MEDINA/4:receipt-recovery','genesis':hash_obj(f.f.g),'namespace':f.ns,'agent':'builder','tenant':'teamA',
+               'deployment':f.f.deployment,'route':hash_obj(f.route),'operation':'first',
+               'prior_grant':hash_obj(g1['grant']),'prior_request':old_request,'prior_receipt':hash_obj(rec),
+               'prior_body':hashlib.sha256(raw_body).hexdigest(),'prior_host':public(f.a),
+               'prior_local_epoch':g1['grant']['solana']['local_epoch'],'prior_chain_epoch':1,
+               'recipient_grant':hash_obj(g2['grant']),'recipient_host':public(f.b),'recipient_local_epoch':4,
+               'recipient_chain_epoch':3,'recipient_ticket':hash_obj(ticket),'nonce':'recovery-one','issued':now,'expires':now+60}
+            def recover(a=auth,g=g2,t=ticket,who=f.b,signer=f.f.owner):
+                return f.result(f.worker(g,t,who,'recover',signed(signer,'recovery',a)))
+            for field,value in [('namespace','0'*64),('prior_body','c'*64),('prior_receipt','d'*64),
+                                ('prior_chain_epoch',2),('recipient_host',public(f.a)),('operation','second')]:
+                self.assertEqual(recover(dict(auth,**{field:value}))['http'],403,field)
+            self.assertEqual(recover(who=f.a)['http'],403)
+            self.assertEqual(recover(signer=f.a)['http'],403)
+            with sqlite3.connect(f.db) as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM solana_receipt_recovery').fetchone()[0],0)
+            # Force actual gateway process loss after the durable recovery
+            # commit but before any HTTP success bytes are sent. Test wrapper
+            # changes only transport timing, not the authorization function.
+            f.gateway.terminate();f.gateway.wait(5)
+            normal_args=f.args;marker=f.r/'recovery-committed-before-response'
+            wrapper='''
+import pathlib,time,compute_gateway
+send=compute_gateway.API.send_json
+def guarded(self,status,data):
+ if data.get('state')=='recovered':
+  pathlib.Path(MARKER).write_text('committed')
+  time.sleep(30)
+ return send(self,status,data)
+compute_gateway.API.send_json=guarded
+compute_gateway.main()
+'''
+            f.args=[normal_args[0],'-c',wrapper.replace('MARKER',repr(str(marker))),*normal_args[2:]]
+            f.start();lost=f.worker(g2,ticket,f.b,'recover',signed(f.f.owner,'recovery',auth))
+            until=time.monotonic()+10
+            while not marker.exists():
+                self.assertLess(time.monotonic(),until,'committed recovery did not reach response gate')
+                time.sleep(.02)
+            with sqlite3.connect(f.db) as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM solana_receipt_recovery').fetchone()[0],1)
+            f.gateway.kill();f.gateway.wait(5);lost.kill();lost.wait(5)
+            f.args=normal_args;f.start()
+            # Independent receiver processes concurrently retry the same authorization.
+            rworkers=[f.worker(g2,ticket,f.b,'recover',signed(f.f.owner,'recovery',auth)) for _ in range(2)]
+            results=[f.result(w) for w in rworkers]
+            valid=[r for r in results if r['http']==200]
+            self.assertTrue(valid,results);out=valid[0]
+            self.assertTrue(all(v==out for v in valid))
+            self.assertEqual(out['body']['state'],'recovered')
+            self.assertEqual(out['body']['receipt'],rec)
+            self.assertEqual(base64.b64decode(out['body']['body_base64']),raw_body)
+            with sqlite3.connect(f.db) as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM solana_receipt_recovery').fetchone()[0],1)
+            # Exact retry keeps the same evidence, no work re-dispatch.
+            self.assertEqual(recover(),out);self.assertEqual(len(f.hits),1)
+            self.assertEqual(recover(dict(auth,nonce='other-nonce'))['http'],403)
+            replacement_ticket=f.ticket(g2,f.b,'first','receipt')
+            self.assertEqual(recover(dict(auth,recipient_ticket=hash_obj(replacement_ticket)),t=replacement_ticket)['http'],403)
+            self.assertEqual(recover(dict(auth,expires=now-1))['http'],403)
+            from active_resource import revoke
+            revoke(f.active,ticket);self.assertEqual(recover()['http'],403)
+            self.assertEqual(len(f.hits),1)
+            good=run(g2,f.b,'second')
             self.assertEqual(good['http'],200);self.assertEqual(good['body']['state'],'committed')
             ev=good['body']['receipt']['solana_authority']
             self.assertEqual((ev['chain_epoch'],ev['local_epoch'],ev['sequence']),(3,4,2))
@@ -211,7 +281,7 @@ class SolanaGateway(unittest.TestCase):
             h3=transition(f.b);transact([checkpoint(5,h3,h2,b,b'\xe1'*32)],b)
             self.assertEqual(run(renewed,f.b,'wrong-receipt')['http'],403);self.assertEqual(len(f.hits),2)
             self.assertEqual(run(f.grant(f.b,'local-only-downgrade'),f.b,'legacy')['http'],403)
-            print('Real finalized Solana program + two distinct workers: sequence catch-up, in-flight revoke withheld, stale/malformed/wrong-network denied, asymmetric epoch handoff, actual slot expiry, exact receipt, no extra egress.')
+            print('Real finalized Solana program + two distinct workers: sequence catch-up, in-flight revoke withheld, stale/malformed/wrong-network denied, asymmetric epoch handoff, explicit owner recovery, actual gateway loss after commit before response, exact restart receipt, actual slot expiry, no extra egress.')
         finally:
             if proxy:proxy.shutdown();proxy.server_close()
             if validator:

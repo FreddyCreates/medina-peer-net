@@ -329,6 +329,106 @@ class Gateway:
             if not still_current or not allowed or int(time.time())>=g['expires'] or db.execute('SELECT 1 FROM revocations WHERE grant_id=?',(gid,)).fetchone():
                 return {'state':'withheld','request_id':opid}
         return {'state':'committed','receipt':rec,'body_base64':base64.b64encode(body).decode()}
+    def recover(self,grant,ticket,authorization,request):
+        """Explicit one-receipt transfer. No egress, quota refill or legacy archive access."""
+        need(self.solana is not None,'chain authority required for recovery')
+        now=int(time.time());g,gid,route=self.read_grant(grant,now)
+        exact(authorization,('recovery','signature'));a=authorization['recovery']
+        exact(a,('domain','genesis','namespace','agent','tenant','deployment','route','operation',
+                 'prior_grant','prior_request','prior_receipt','prior_body','prior_host','prior_local_epoch','prior_chain_epoch',
+                 'recipient_grant','recipient_host','recipient_local_epoch','recipient_chain_epoch','recipient_ticket','nonce','issued','expires'))
+        need(type(ticket)==dict,'recovery ticket required')
+        expected={'domain':'MEDINA/4:receipt-recovery','genesis':self.genesis,'namespace':self.active_namespace,
+          'agent':g['agent'],'tenant':g['tenant'],'deployment':g['deployment'],'route':g['route'],
+          'recipient_grant':gid,'recipient_host':bytes(sa.pubkey(g['delegate'])).hex(),
+          'recipient_local_epoch':g['solana']['local_epoch'],'recipient_chain_epoch':g['solana']['chain_epoch'],
+          'recipient_ticket':hash_obj(ticket)}
+        need(all(a[k]==v for k,v in expected.items()),'recovery recipient or authority binding')
+        need(token(a['operation']) and token(a['nonce']) and all(digest(a[k]) for k in
+          ('prior_grant','prior_request','prior_receipt','prior_body','prior_host')) and
+          integer(a['prior_local_epoch'],1,2**62) and integer(a['prior_chain_epoch'],1,2**62) and
+          a['prior_local_epoch']<a['recipient_local_epoch'] and a['prior_chain_epoch']<a['recipient_chain_epoch'],
+          'prior recovery binding')
+        need(integer(a['issued'],0,2**53) and integer(a['expires'],0,2**53) and
+          g['issued']<=a['issued']<=now<a['expires']<=g['expires'] and a['expires']-a['issued']<=MAX_GRANT_TTL,
+          'recovery validity')
+        verify(bytes.fromhex(self.g['authority']),authorization['signature'],a)
+        exact(request,('request','signature'))
+        r={'domain':'MEDINA/4:receipt-recovery-request','authorization':hash_obj(a)}
+        need(request['request']==r,'recipient proof binding')
+        verify(bytes.fromhex(a['recipient_host']),request['signature'],r)
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE');self.require_authority_mode(db);ar.observe_clock(db,g['agent'])
+        observation=self.solana.observe(g,self.db)
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE');self.require_authority_mode(db)
+            allowed,height,head=self.admit_ledger(db,g)
+            db.commit();db.execute('BEGIN IMMEDIATE')
+            self.require_authority_mode(db)
+            need(allowed and db.execute('SELECT height,head FROM identity').fetchone()==(height,head),'current deployment denied')
+            clock=db.execute('SELECT time_floor FROM lineage WHERE agent=?',(g['agent'],)).fetchone()
+            need(clock and max(time.time(),clock[0]/1000)<min(g['expires'],a['expires']),'recovery expired')
+            need(not db.execute('SELECT 1 FROM revocations WHERE grant_id=?',(gid,)).fetchone(),'recipient grant revoked')
+            eg=db.execute('SELECT id,revoked,grant FROM grants WHERE nonce=?',(g['nonce'],)).fetchone()
+            need(not eg or eg==(gid,0,canonical(g)),'recipient grant invalid')
+            scoped=ar.validate_ticket(db,ticket,self.active_namespace,g['agent'],a['recipient_host'],
+                a['recipient_local_epoch'],gid,g['route'],a['operation'],'receipt')
+            evidence=self.solana.admit(db,g,{'epoch':a['recipient_local_epoch'],'host':a['recipient_host']},ticket,observation)
+            prior=ar.recorded(db,g['agent'],a['operation'])
+            need(prior and prior[0]==a['prior_grant'] and prior[2]==a['prior_request'] and
+                prior[3:]==(a['prior_host'],a['prior_local_epoch'],'committed'),'prior operation not terminal or mismatched')
+            old=db.execute('SELECT request_hash,state,receipt,body FROM operations WHERE grant_id=? AND id=?',
+                 (a['prior_grant'],a['operation'])).fetchone()
+            need(old and old[:2]==(a['prior_request'],'committed') and type(old[2])==bytes and type(old[3])==bytes,
+                 'terminal retained receipt required')
+            original=db.execute('SELECT grant FROM grants WHERE id=?',(a['prior_grant'],)).fetchone()
+            need(original,'original authority absent')
+            oldg=json.loads(original[0],object_pairs_hook=unique_object)
+            need(hash_obj(oldg)==a['prior_grant'] and oldg.get('domain')==sa.DOMAIN and
+              all(oldg.get(k)==g[k] for k in ('genesis','namespace','agent','tenant','deployment','route')) and
+              bytes(sa.pubkey(oldg['delegate'])).hex()==a['prior_host'],'original authority mismatch')
+            ob=self.solana.validate_binding(oldg)
+            need(ob['chain_epoch']==a['prior_chain_epoch'] and ob['local_epoch']==a['prior_local_epoch'] and
+              all(ob[k]==g['solana'][k] for k in ('owner','program','program_sha256','genesis_hash','agent_id','pda')),
+              'original chain authority mismatch')
+            rec=json.loads(old[2],object_pairs_hook=unique_object);body=old[3];ce=rec.get('solana_authority',{})
+            need(hash_obj(rec)==a['prior_receipt'] and canonical(rec)==old[2] and
+              hashlib.sha256(body).hexdigest()==a['prior_body']==rec.get('body_sha256') and
+              len(body)==rec.get('bytes') and len(body)<=min(scoped,route['limit'],g['bytes']) and
+              all(rec.get(k)==v for k,v in {'domain':'MEDINA/3:solana-active-compute-receipt','genesis':self.genesis,
+                'active_namespace':self.active_namespace,'agent':g['agent'],'tenant':g['tenant'],'route':g['route'],
+                'grant':a['prior_grant'],'request_id':a['operation'],'host':a['prior_host'],
+                'epoch':a['prior_local_epoch'],'resource_ticket':prior[1]}.items()) and
+              all(ce.get(k)==v for k,v in {'pda':ob['pda'],'agent_id':ob['agent_id'],'owner':ob['owner'],
+                'program':ob['program'],'program_sha256':ob['program_sha256'],'network_genesis':ob['genesis_hash'],
+                'chain_epoch':ob['chain_epoch'],'local_epoch':ob['local_epoch']}.items()),'retained receipt evidence mismatch')
+            # No untrusted remote calls while consuming. A nonce and prior
+            # operation identify one exact recipient authorization. Persist a
+            # stable receipt before returning; a lost response is recoverable
+            # only while the exact recipient authority remains current.
+            existing=db.execute('SELECT nonce,authorization,target_grant,target_ticket,receipt FROM solana_receipt_recovery WHERE old_grant=? AND operation=?',
+                (a['prior_grant'],a['operation'])).fetchone()
+            enc=canonical({'authorization':authorization,'request':request})
+            fixed={'domain':'MEDINA/4:receipt-recovery-receipt','authorization':hash_obj(a),
+                  'prior_receipt':a['prior_receipt'],'prior_body':a['prior_body'],'recipient_host':a['recipient_host'],
+                  'recipient_grant':gid,'recipient_ticket':a['recipient_ticket']}
+            if existing:
+                need(existing[:4]==(a['nonce'],enc,gid,a['recipient_ticket']),'recovery already consumed for different authorization')
+                recovered=json.loads(existing[4],object_pairs_hook=unique_object)
+                exact(recovered,tuple(fixed)+('solana_authority',))
+                need(canonical(recovered)==existing[4] and all(recovered[k]==v for k,v in fixed.items()),
+                    'stored recovery receipt mismatch')
+                historical=recovered['solana_authority'];exact(historical,tuple(evidence))
+                need(all(historical[k]==evidence[k] for k in evidence if k not in ('context_slot','finalized_slot')) and
+                     integer(historical['context_slot'],0,evidence['context_slot']) and
+                     historical['context_slot']==historical['finalized_slot'],'stored recovery authority mismatch')
+            else:
+                need(not db.execute('SELECT 1 FROM solana_receipt_recovery WHERE nonce=?',(a['nonce'],)).fetchone(),'recovery nonce used')
+                recovered={**fixed,'solana_authority':evidence}
+                db.execute('INSERT INTO solana_receipt_recovery VALUES(?,?,?,?,?,?,?)',
+                  (a['nonce'],a['prior_grant'],a['operation'],enc,gid,a['recipient_ticket'],canonical(recovered)))
+            return {'state':'recovered','receipt':rec,'recovery_receipt':recovered,'body_base64':base64.b64encode(body).decode()}
+
     def revoke(self,signed):
         exact(signed,('revoke','signature'));r=signed['revoke'];exact(r,('domain','genesis','grant'))
         need(r['domain']=='MEDINA/1:compute-revoke' and r['genesis']==self.genesis and digest(r['grant']),'revocation binding')
@@ -350,11 +450,13 @@ class API(BaseHTTPRequestHandler):
             self.send_json(200,{'alive':True,'protocol':protocol,'network':'PRIVATE_LOOPBACK_OFFCHAIN','authority':'finalized-solana-and-local' if g.solana else 'local-only'})
         else:self.send_json(404,{'error':'not found'})
     def do_POST(self):
-        if self.path not in ('/v1/compute','/v1/revoke'):self.send_json(404,{'error':'not found'});return
+        if self.path not in ('/v1/compute','/v1/revoke','/v1/recover'):self.send_json(404,{'error':'not found'});return
         try:
             n=int(self.headers.get('Content-Length','0'));need(0<n<=8192,'request bound')
             body=json.loads(self.rfile.read(n),object_pairs_hook=unique_object)
             if self.path=='/v1/revoke':result=self.server.gateway.revoke(body)
+            elif self.path=='/v1/recover':
+                exact(body,('grant','ticket','authorization','request'));result=self.server.gateway.recover(body['grant'],body['ticket'],body['authorization'],body['request'])
             else:
                 if self.server.gateway.active_namespace:
                     exact(body,('grant','request','ticket'));result=self.server.gateway.use(body['grant'],body['request'],ticket=body['ticket'])
