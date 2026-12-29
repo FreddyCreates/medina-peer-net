@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from cryptography.hazmat.primitives.serialization import Encoding,PrivateFormat,NoEncryption
 from chain import canonical,hash_obj,public
 from active_state import signable
+import compact_checkpoint as compact
 from active_resource import delegate
 from compute_gateway import Gateway,solana_grant_message,b58encode
 from solana_authority import stable_id,address,programdata_address,UPGRADEABLE_LOADER,ZERO
@@ -153,7 +154,12 @@ class SolanaGateway(unittest.TestCase):
             control['mode']='normal'
             # The local checkpoint moves ahead of Solana; exact chain/local
             # sequence and roots must match before any egress can begin.
+            opt=f.active.enable_compact('builder');self.assertEqual(opt['first_version'],2)
             h2=transition(f.a)
+            cp_ticket=f.active.delegate('builder',public(f.a),f.epoch,'compact-cp',10,1024,55000,'review_required')
+            cp=f.active.checkpoint_bundle(cp_ticket,[],f.a.sign(compact.transfer_message(cp_ticket,[])).hex())
+            self.assertEqual(hash_obj(cp['manifest']),h2['root'])
+            self.assertEqual(compact.restore_bundle(f.active.key,cp,h2['root'],'builder',opt['scope'],h2['version'],h1['root']),{'step':2})
             self.assertEqual(run(g1,f.a,'ahead')['http'],403);self.assertEqual(f.hits,[])
             transact([checkpoint(1,h2,h1,a)],a)
             t=f.ticket(g1,f.a,'first','execute');first=f.worker(g1,t,f.a,'execute')
@@ -183,6 +189,10 @@ class SolanaGateway(unittest.TestCase):
             # explicit mapping, not assume local wallclock epoch equals Solana.
             f.active.handoff('builder',public(f.b),2,60000);f.epoch=3
             f.active.handoff('builder',public(f.b),3,60000);f.epoch=4
+            with self.assertRaises(ValueError):f.active.checkpoint_bundle(cp_ticket,[],f.a.sign(compact.transfer_message(cp_ticket,[])).hex())
+            recipient=f.active.delegate('builder',public(f.b),f.epoch,'compact-recipient',10,1024,55000,'review_required')
+            portable=f.active.checkpoint_bundle(recipient,[],f.b.sign(compact.transfer_message(recipient,[])).hex())
+            self.assertEqual(compact.restore_bundle(f.active.key,portable,h2['root'],'builder',opt['scope'],h2['version'],h1['root']),{'step':2})
             transact([lease(2,b)])
             self.assertEqual(run(g1,f.b,'first','receipt')['http'],403)
             bad=grant(f.b,'wrong-epoch',2);self.assertEqual(run(bad,f.b,'wrong-epoch')['http'],403)
@@ -281,7 +291,7 @@ compute_gateway.main()
             h3=transition(f.b);transact([checkpoint(5,h3,h2,b,b'\xe1'*32)],b)
             self.assertEqual(run(renewed,f.b,'wrong-receipt')['http'],403);self.assertEqual(len(f.hits),2)
             self.assertEqual(run(f.grant(f.b,'local-only-downgrade'),f.b,'legacy')['http'],403)
-            print('Real finalized Solana program + two distinct workers: sequence catch-up, in-flight revoke withheld, stale/malformed/wrong-network denied, asymmetric epoch handoff, explicit owner recovery, actual gateway loss after commit before response, exact restart receipt, actual slot expiry, no extra egress.')
+            print('Real finalized Solana program + two distinct workers: sequence catch-up, in-flight revoke withheld, stale/malformed/wrong-network denied, asymmetric epoch handoff, compact encrypted checkpoint handoff, explicit owner recovery, actual gateway loss after commit before response, exact restart receipt, actual slot expiry, no extra egress.')
         finally:
             if proxy:proxy.shutdown();proxy.server_close()
             if validator:

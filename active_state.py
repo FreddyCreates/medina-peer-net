@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 import time
+import compact_checkpoint as compact
 from contextlib import contextmanager
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives import hashes
@@ -82,6 +83,7 @@ class ActiveState:
         self.db.executescript("""
         PRAGMA journal_mode=WAL;
         PRAGMA foreign_keys=ON;
+        PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS lineage(
           agent TEXT PRIMARY KEY, version INTEGER NOT NULL, root TEXT NOT NULL,
           receipt TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0,
@@ -92,6 +94,7 @@ class ActiveState:
         CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, body BLOB NOT NULL,
           receipt TEXT, request_hash TEXT);
         """)
+        compact.setup(self.db)
     def close(self):
         self.db.close()
     @contextmanager
@@ -128,16 +131,50 @@ class ActiveState:
         receipt = digest(record)
         self.db.execute("INSERT INTO evidence VALUES (?,?,?,?)", (agent,version,receipt,canonical(record)))
         return receipt
-    def create(self, agent, state):
+    def create(self, agent, state, *, compact_enabled=False):
         identity(agent)
+        if type(compact_enabled) is not bool:raise ValueError("compact opt-in must be explicit")
         with self.tx():
-            p = packet(agent_key(self.key,agent), agent, 0, None, state)
+            if compact_enabled:compact.activate(self.db,agent,0)
+            p = self._make_packet(agent,0,None,state)
             root = self._insert_packet(p)
             receipt = self._append(agent, 0, {"domain":DOMAIN,"agent":agent,"version":0,
                 "parent":None,"root":root,"previous_receipt":None,"event":"genesis"})
             self.db.execute("INSERT INTO lineage(agent,version,root,receipt,time_floor) VALUES (?,?,?,?,?)",
                             (agent,0,root,receipt,integer(self.clock(),0,2**62)))
         return receipt
+    def enable_compact(self,agent):
+        """Owner/controller-only irreversible per-agent opt-in for subsequent versions."""
+        with self.tx():
+            h=self._head(agent)
+            old=compact.policy(self.db,agent)
+            if old:return {"scope":old[0],"first_version":old[1]}
+            self.verify(agent)
+            scope,first=compact.activate(self.db,agent,h["version"]+1)
+            return {"scope":scope,"first_version":first}
+    def _make_packet(self,agent,version,parent,state):
+        policy=compact.policy(self.db,agent)
+        if policy and version>=policy[1]:
+            return compact.store(self.db,self.key,agent,policy[0],version,parent,canonical(state))
+        return packet(agent_key(self.key,agent),agent,version,parent,state)
+    def _packet_format(self,agent,version,p):
+        policy=compact.policy(self.db,agent)
+        enabled=policy is not None and version>=policy[1]
+        is_compact=type(p) is dict and type(p.get("aad")) is dict and p["aad"].get("domain")==compact.DOMAIN
+        if enabled!=is_compact:raise ValueError("checkpoint format/policy mismatch")
+        return policy[0] if enabled else None
+    def _restore_packet(self,agent,version,parent,root,p):
+        scope=self._packet_format(agent,version,p)
+        if scope is not None:return compact.restore(self.db,self.key,p,root,agent,scope,version,parent)
+        return restore(agent_key(self.key,agent),p,root,agent,version,parent)
+    def revoke_compact_ticket(self,ticket):
+        """Controller revokes a ticket on an opted-in agent; no remote endpoint."""
+        with self.tx():
+            self._ticket_row(ticket)
+            if not compact.policy(self.db,ticket["agent"]):raise ValueError("compact policy required")
+            self.db.execute("INSERT OR IGNORE INTO compact_checkpoint_revocations VALUES(?)",(ticket["ticket_id"],))
+    def _compact_revoked(self,ticket):
+        return self.db.execute("SELECT 1 FROM compact_checkpoint_revocations WHERE ticket=?",(ticket["ticket_id"],)).fetchone() is not None
     def handoff(self, agent, host_public, expected_epoch, ttl_ms):
         hex32(host_public);integer(expected_epoch,0,2**62);integer(ttl_ms,1,MAX_TTL_MS)
         self._observe(agent)
@@ -175,7 +212,26 @@ class ActiveState:
             h=self._head(ticket["agent"])
             self._validate_ticket(ticket,h)
             p=self.db.execute("SELECT packet FROM checkpoints WHERE root=?",(h["root"],)).fetchone()
-            return json.loads(p["packet"])
+            if p is None:raise ValueError("checkpoint missing")
+            p=json.loads(p["packet"])
+            if self._packet_format(ticket["agent"],h["version"],p) is not None:
+                raise ValueError("compact transfer requires signed checkpoint_bundle")
+            return p
+    def checkpoint_bundle(self,ticket,known,signature):
+        """Controller-mediated compact transfer, bound to active host possession and cache inventory."""
+        signed=compact.transfer_message(ticket,known)
+        if not isinstance(signature,str) or not re.fullmatch(r"[0-9a-f]{128}",signature):raise ValueError("signature encoding")
+        self._observe(ticket["agent"])
+        with self.tx():
+            h=self._head(ticket["agent"]);self._validate_ticket(ticket,h)
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(ticket["host"])).verify(bytes.fromhex(signature),signed)
+            r,p=self._version_packet(ticket["agent"],h["version"])
+            if r["root"]!=h["root"]:raise ValueError("head checkpoint mismatch")
+            scope=self._packet_format(ticket["agent"],h["version"],p)
+            if scope is None:raise ValueError("legacy checkpoint uses checkpoint")
+            result=compact.bundle(self.db,self.key,p,h["root"],ticket["agent"],scope,h["version"],r["parent"],known)
+            self._validate_ticket(ticket,h)
+            return result
     def _ticket_row(self, ticket):
         r=self.db.execute("SELECT * FROM tickets WHERE id=?",(ticket["ticket_id"],)).fetchone()
         if r is None or r["body"] != canonical(ticket):
@@ -184,7 +240,7 @@ class ActiveState:
     def _validate_ticket(self,ticket,h):
         row=self._ticket_row(ticket)
         self._lease(h,ticket["host"],ticket["epoch"])
-        if row["receipt"] is not None or self._now(h)>=ticket["deadline"]:
+        if row["receipt"] is not None or self._now(h)>=ticket["deadline"] or self._compact_revoked(ticket):
             raise ValueError("used/expired ticket")
         if (ticket["version"],ticket["root"],ticket["prior_receipt"]) != (h["version"],h["root"],h["receipt"]):
             raise ValueError("stale checkpoint")
@@ -206,6 +262,10 @@ class ActiveState:
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(ticket["host"])).verify(bytes.fromhex(signature),signed)
             request_hash=hashlib.sha256(signed).hexdigest()
             if row["receipt"] is not None:
+                policy=compact.policy(self.db,ticket["agent"])
+                if policy and ticket["version"]+1>=policy[1]:
+                    self._lease(h,ticket["host"],ticket["epoch"])
+                    if self._now(h)>=ticket["deadline"] or self._compact_revoked(ticket):raise ValueError("compact replay authority expired or revoked")
                 if row["request_hash"]!=request_hash:
                     raise ValueError("ticket replay mismatch")
                 return {"receipt":row["receipt"], "replay":True}
@@ -213,16 +273,59 @@ class ActiveState:
             if ticks>ticket["ceiling"]["ticks"] or len(raw)>ticket["ceiling"]["bytes"]:
                 raise ValueError("delegation ceiling")
             version=h["version"]+1
-            root=self._insert_packet(packet(agent_key(self.key,ticket["agent"]),ticket["agent"],version,h["root"],next_state))
+            root=self._insert_packet(self._make_packet(ticket["agent"],version,h["root"],next_state))
             record={"domain":DOMAIN,"agent":ticket["agent"],"version":version,"parent":h["root"],
                 "root":root,"previous_receipt":h["receipt"],"ticket":ticket,"worker_signature":signature,
                 "request_hash":request_hash,"state_digest":digest(next_state),"ticks":ticks,"evidence":evidence}
+            policy=compact.policy(self.db,ticket["agent"])
+            if policy and version>=policy[1]:
+                record["state_digest"]=compact.payload_digest(self.key,ticket["agent"],policy[0],raw)
+                record["state_digest_mode"]="scope-hmac-sha256"
             receipt=self._append(ticket["agent"],version,record)
+            if policy and version>=policy[1]:self._validate_ticket(ticket,h)
             self.db.execute("UPDATE lineage SET version=?,root=?,receipt=?,time_floor=? WHERE agent=?",
                 (version,root,receipt,self._now(h),ticket["agent"]))
             self.db.execute("UPDATE tickets SET receipt=?,request_hash=? WHERE id=?",
                 (receipt,request_hash,ticket["ticket_id"]))
             return {"receipt":receipt,"replay":False}
+    def _version_packet(self,agent,version):
+        integer(version,0,2**62)
+        h=self._head(agent)
+        if version>h["version"]:raise ValueError("future checkpoint")
+        item=self.db.execute("SELECT receipt,record FROM evidence WHERE agent=? AND version=?",(agent,version)).fetchone()
+        if item is None:raise ValueError("checkpoint evidence missing")
+        r=json.loads(item["record"])
+        if (r.get("agent"),r.get("version"),digest(r))!=(agent,version,item["receipt"]):raise ValueError("checkpoint evidence mismatch")
+        if version:
+            prior=self.db.execute("SELECT receipt,record FROM evidence WHERE agent=? AND version=?",(agent,version-1)).fetchone()
+            if prior is None:raise ValueError("checkpoint parent evidence missing")
+            pr=json.loads(prior["record"])
+            if (pr.get("agent"),pr.get("version"),digest(pr),pr.get("root"),prior["receipt"])!=(agent,version-1,prior["receipt"],r["parent"],r["previous_receipt"]):raise ValueError("checkpoint parent mismatch")
+        elif r["parent"] is not None or r["previous_receipt"] is not None:raise ValueError("checkpoint genesis mismatch")
+        if version==h["version"] and (r["root"],item["receipt"])!=(h["root"],h["receipt"]):raise ValueError("head mismatch")
+        p=self.db.execute("SELECT packet FROM checkpoints WHERE root=?",(r["root"],)).fetchone()
+        if p is None:raise ValueError("checkpoint packet missing")
+        return r,json.loads(p["packet"])
+    def _evidence_digest(self,agent,version,state,record):
+        policy=compact.policy(self.db,agent)
+        enabled=policy is not None and version>=policy[1]
+        if enabled:
+            if record.get("state_digest_mode")!="scope-hmac-sha256":raise ValueError("compact state evidence mode")
+            return compact.payload_digest(self.key,agent,policy[0],canonical(state))
+        if "state_digest_mode" in record:raise ValueError("legacy state evidence mode")
+        return digest(state)
+    def restore_at(self,agent,version):
+        """Owner-local historical restore; authenticates this packet and its signed evidence.
+        Full canonical history verification remains verify(agent)."""
+        with self.tx():
+            r,p=self._version_packet(agent,version)
+            state=self._restore_packet(agent,version,r["parent"],r["root"],p)
+            if version:
+                t=r["ticket"];signed=signable(t,state,r["ticks"],r["evidence"])
+                if (t["agent"],t["version"],t["root"],t["prior_receipt"])!=(agent,version-1,r["parent"],r["previous_receipt"]):raise ValueError("broken ticket lineage")
+                if self._evidence_digest(agent,version,state,r)!=r["state_digest"] or hashlib.sha256(signed).hexdigest()!=r["request_hash"]:raise ValueError("broken state evidence")
+                Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["host"])).verify(bytes.fromhex(r["worker_signature"]),signed)
+            return state
     def history(self,agent):
         self._head(agent)
         return [dict(receipt=x["receipt"],record=json.loads(x["record"])) for x in
@@ -236,12 +339,13 @@ class ActiveState:
                 raise ValueError("broken history")
             if digest(r)!=item["receipt"]: raise ValueError("receipt digest mismatch")
             p=self.db.execute("SELECT packet FROM checkpoints WHERE root=?",(r["root"],)).fetchone()
-            state=restore(agent_key(self.key,agent),json.loads(p["packet"]),r["root"],agent,version,parent)
+            if p is None:raise ValueError("checkpoint packet missing")
+            state=self._restore_packet(agent,version,parent,r["root"],json.loads(p["packet"]))
             if version:
                 t=r["ticket"];signed=signable(t,state,r["ticks"],r["evidence"])
                 if (t["agent"],t["version"],t["root"],t["prior_receipt"])!=(agent,version-1,parent,prev):
                     raise ValueError("broken ticket lineage")
-                if digest(state)!=r["state_digest"] or hashlib.sha256(signed).hexdigest()!=r["request_hash"]:
+                if self._evidence_digest(agent,version,state,r)!=r["state_digest"] or hashlib.sha256(signed).hexdigest()!=r["request_hash"]:
                     raise ValueError("broken state evidence")
                 Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["host"])).verify(
                     bytes.fromhex(r["worker_signature"]),signed)
