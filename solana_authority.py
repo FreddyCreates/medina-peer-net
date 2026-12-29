@@ -9,8 +9,8 @@ from active_state import canonical,digest,hex32,integer
 from software import unique_object
 
 DOMAIN='MEDINA/3:solana-active-compute-grant'
-MODE='chain-bound-v2'
-QUARANTINED='chain-quarantined-v2'
+MODE='chain-bound-v3'
+QUARANTINED='chain-quarantined-v3'
 SEED=b'mpn-agent-v1'
 LOADER='BPFLoader2111111111111111111111111111111111'
 UPGRADEABLE_LOADER='BPFLoaderUpgradeab1e11111111111111111111111'
@@ -142,10 +142,14 @@ class Authority:
         db.execute('BEGIN IMMEDIATE')
         try:
             row=db.execute('SELECT mode,fingerprint FROM solana_authority WHERE id=1').fetchone()
-            require(not row or row in (('local-only',None),('chain-bound',self.fingerprint),(MODE,self.fingerprint),(QUARANTINED,self.fingerprint)),'Solana authority configuration changed; migration required')
+            require(not row or row in (('local-only',None),('chain-bound',self.fingerprint),('chain-bound-v2',self.fingerprint),('chain-quarantined-v2',self.fingerprint),(MODE,self.fingerprint),(QUARANTINED,self.fingerprint)),'Solana authority configuration changed; migration required')
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operations'").fetchone():
                 self.guard_legacy_journal(db)
-            mode=QUARANTINED if db.execute('SELECT 1 FROM solana_authority_fault WHERE id=1').fetchone() or (row and row[0]==QUARANTINED) else MODE
+            db.execute("""CREATE TABLE IF NOT EXISTS solana_receipt_recovery(nonce TEXT PRIMARY KEY,
+                old_grant TEXT NOT NULL, operation TEXT NOT NULL, authorization BLOB NOT NULL,
+                target_grant TEXT NOT NULL, target_ticket TEXT NOT NULL, receipt BLOB NOT NULL,
+                UNIQUE(old_grant,operation))""")
+            mode=QUARANTINED if db.execute('SELECT 1 FROM solana_authority_fault WHERE id=1').fetchone() or (row and row[0] in (QUARANTINED,'chain-quarantined-v2')) else MODE
             if not row:db.execute("INSERT INTO solana_authority VALUES(1,?,?,0)",(mode,self.fingerprint))
             else:db.execute("UPDATE solana_authority SET mode=?,fingerprint=? WHERE id=1",(mode,self.fingerprint))
             db.commit()
@@ -168,16 +172,18 @@ class Authority:
             saved=db.execute('SELECT body,receipt FROM solana_withheld_legacy WHERE grant_id=? AND id=?',(gid,ident)).fetchone()
             require(saved==(body,receipt),'legacy payload archive mismatch')
             db.execute('UPDATE operations SET body=NULL WHERE grant_id=? AND id=?',(gid,ident))
+        for trigger in ('solana_legacy_grant_insert_guard','solana_legacy_operation_insert_guard','solana_legacy_operation_update_guard'):
+            db.execute('DROP TRIGGER IF EXISTS '+trigger)
         db.execute("""CREATE TRIGGER IF NOT EXISTS solana_legacy_grant_insert_guard BEFORE INSERT ON grants
-           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2') AND
+           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2','chain-bound-v3','chain-quarantined-v3') AND
              COALESCE(json_extract(CAST(NEW.grant AS TEXT),'$.domain'),'')!='MEDINA/3:solana-active-compute-grant'
            BEGIN SELECT RAISE(ABORT,'chain-bound journal refuses legacy grants'); END""")
         db.execute("""CREATE TRIGGER IF NOT EXISTS solana_legacy_operation_insert_guard BEFORE INSERT ON operations
-           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2') AND
+           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2','chain-bound-v3','chain-quarantined-v3') AND
              COALESCE((SELECT json_extract(CAST(grant AS TEXT),'$.domain') FROM grants WHERE id=NEW.grant_id),'')!='MEDINA/3:solana-active-compute-grant'
            BEGIN SELECT RAISE(ABORT,'chain-bound journal refuses legacy operations'); END""")
         db.execute("""CREATE TRIGGER IF NOT EXISTS solana_legacy_operation_update_guard BEFORE UPDATE OF state,receipt,body ON operations
-           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2') AND
+           WHEN (SELECT mode FROM solana_authority WHERE id=1) IN ('chain-bound','chain-bound-v2','chain-quarantined-v2','chain-bound-v3','chain-quarantined-v3') AND
              COALESCE((SELECT json_extract(CAST(grant AS TEXT),'$.domain') FROM grants WHERE id=OLD.grant_id),'')!='MEDINA/3:solana-active-compute-grant'
              AND NOT(NEW.state=OLD.state AND NEW.receipt IS OLD.receipt AND NEW.body IS NULL)
            BEGIN SELECT RAISE(ABORT,'chain-bound journal refuses legacy operation mutation'); END""")

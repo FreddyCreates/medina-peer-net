@@ -13,7 +13,7 @@ class Controlled:
     def __init__(self,f):
         from solders.pubkey import Pubkey
         self.f=f;self.program=str(Pubkey.from_bytes(b'P'*32));self.network=str(Pubkey.from_bytes(b'N'*32));self.owner=b58encode(bytes.fromhex(public(f.f.owner)))
-        self.image=b'\x7fELF-exact-controlled-unit-image';self.slot=100;self.slot_queue=[];self.account_slot_queue=[];self.block_offset=0;self.epoch=1;self.revoked=False;self.delay=0;self.calls=[];self.account_slot=None;self.malformed=False
+        self.image=b'\x7fELF-exact-controlled-unit-image';self.slot=100;self.slot_queue=[];self.account_slot_queue=[];self.block_offset=0;self.epoch=1;self.revoked=False;self.who=f.a;self.delay=0;self.calls=[];self.account_slot=None;self.malformed=False
         a=stable_id(f.ns,hash_obj(f.f.g),f.f.deployment,'builder');pda,bump=address(self.program,self.owner,a);self.agent=a;self.pda=str(pda);self.bump=bump
         outer=self
         class RPC(BaseHTTPRequestHandler):
@@ -39,7 +39,7 @@ class Controlled:
     def agent_account(self):
         with sqlite3.connect(self.f.db) as db:root=db.execute("SELECT root FROM lineage WHERE agent='builder'").fetchone()[0]
         d=bytearray(240);d[:8]=b'MPNAGT01';d[8]=1;d[9]=self.bump;d[16:48]=bytes.fromhex(public(self.f.f.owner));d[48:80]=self.agent
-        if not self.revoked:d[80:112]=bytes.fromhex(public(self.f.a))
+        if not self.revoked:d[80:112]=bytes.fromhex(public(self.who))
         struct.pack_into('<QQQQ',d,112,self.epoch,0 if self.revoked else 1000,0,0)
         d[176:208]=bytes.fromhex(root)
         return self.account(self.program,d)
@@ -159,6 +159,29 @@ except ValueError:print(json.dumps({'state':'denied'}))
               env={**os.environ,'PYTHONPATH':path+':'+str(pathlib.Path(path)/'.chain-deps'),'PYTHONDONTWRITEBYTECODE':'1'}))
         prior=old();self.assertEqual(prior['state'],'committed')
         with sqlite3.connect(f.db) as db:self.assertEqual(db.execute('SELECT mode FROM solana_authority').fetchone()[0],'chain-bound')
+        gw=self.gateway();self.assertEqual(old(),{'state':'denied'})
+        with sqlite3.connect(f.db) as db:self.assertEqual(db.execute('SELECT mode FROM solana_authority').fetchone()[0],MODE)
+        current=f.ticket(g,f.a,'previous-op','receipt')
+        self.assertEqual(self.invoke(gw,g,current,f.a,'receipt'),prior)
+        self.assertEqual(f.hits,['/v1/screen/see'])
+    def test_actual_v2_chain_binary_pin(self):
+        path=os.environ.get('MPN_AUDIT_PREV_V2_SOURCE')
+        if not path:self.skipTest('exact previous chain-aware source path not supplied')
+        f=self.f;g=self.rpc.grant('previous-chain');t=f.ticket(g,f.a,'previous-op','execute');f.release.set()
+        spec=f.r/'prev-chain.json';spec.write_bytes(canonical({'g':f.f.g,'ledger':str(f.f.base/'blocks'),'db':str(f.db),'route':f.route,'ns':f.ns,'cfg':self.rpc.cfg,
+            'token':f.env['MPN_VLAPTOP_OBSERVER_fixture'],'grant':g,'ticket':t,'request':signed(f.a,'request',active_invocation(hash_obj(g['grant']),'execute','previous-op',t))}))
+        script="""import json,sys;from compute_gateway import Gateway
+d=json.load(open(sys.argv[1]))
+try:
+ gw=Gateway(d['g'],d['ledger'],d['db'],[d['route']],{'fixture':d['token']},active_namespace=d['ns'],solana_config=d['cfg'])
+ print(json.dumps(gw.use(d['grant'],d['request'],ticket=d['ticket'])))
+except ValueError:print(json.dumps({'state':'denied'}))
+"""
+        def old():
+            return json.loads(subprocess.check_output([sys.executable,'-c',script,str(spec)],cwd=path,text=True,
+              env={**os.environ,'PYTHONPATH':path+':'+str(pathlib.Path(path)/'.chain-deps'),'PYTHONDONTWRITEBYTECODE':'1'}))
+        prior=old();self.assertEqual(prior['state'],'committed')
+        with sqlite3.connect(f.db) as db:self.assertEqual(db.execute('SELECT mode FROM solana_authority').fetchone()[0],'chain-bound-v2')
         gw=self.gateway();self.assertEqual(old(),{'state':'denied'})
         with sqlite3.connect(f.db) as db:self.assertEqual(db.execute('SELECT mode FROM solana_authority').fetchone()[0],MODE)
         current=f.ticket(g,f.a,'previous-op','receipt')
