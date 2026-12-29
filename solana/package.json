@@ -1,0 +1,12 @@
+{
+  "name": "medina-peer-net-solana",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/abi.test.mjs",
+    "test:validator": "node --test tests/validator.test.mjs"
+  },
+  "dependencies": {"@solana/web3.js":"1.98.4"},
+  "overrides":{"@solana/web3.js":{"rpc-websockets":"9.3.8"}}
+}
