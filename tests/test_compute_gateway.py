@@ -168,7 +168,7 @@ class GatewayTests(unittest.TestCase):
         upstream=ThreadingHTTPServer(('127.0.0.1',0),Fixture);threading.Thread(target=upstream.serve_forever,daemon=True).start()
         route={'id':'seat','tenant':'teamA','kind':'vlaptop-observe','target':f'http://127.0.0.1:{upstream.server_port}/v1/screen/see','limit':256}
         paths=self.r/'routes.json';paths.write_bytes(canonical([route]));p=port();journal=self.r/'real-process.sqlite'
-        args=[sys.executable,'compute_gateway.py',str(self.f.base/'genesis.json'),str(self.f.base/'blocks'),str(journal),str(paths),'--port',str(p)]
+        args=[sys.executable,'compute_gateway.py',str(self.f.base/'genesis.json'),str(self.f.base/'blocks'),str(journal),str(paths),'--port',str(p),'--standalone-review']
         env={**os.environ,'MPN_VLAPTOP_OBSERVER_seat':'fixture-observer-token-not-live-00000000000'}
         g=self.f.grant(route,nonce='process');req=self.f.request(g)
         def send(req):

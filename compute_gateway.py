@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from chain import canonical,hash_obj,validate_genesis,initial,verify_votes,check_header,block_id
 from software import unique_object
+import active_resource as ar
 
 MAX_BODY=262144
 MAX_GRANT_TTL=900
@@ -128,6 +129,13 @@ def grant_message(genesis,agent,tenant,deployment,delegate,route,nonce,issued,ex
     return {'domain':'MEDINA/1:compute-grant','genesis':genesis,'agent':agent,'tenant':tenant,'deployment':deployment,'delegate':delegate,'route':hash_obj(route),'nonce':nonce,'issued':issued,'expires':expires,'calls':calls,'bytes':bytes_limit}
 def invocation(grant_id,op,item):
     return {'domain':'MEDINA/1:compute-invocation','grant':grant_id,'op':op,'id':item}
+def active_grant_message(namespace, *args, **kwargs):
+    return {**grant_message(*args,**kwargs),'domain':'MEDINA/2:active-compute-grant',
+            'namespace':namespace,'recovery':'current-host-receipt-only'}
+def active_invocation(grant_id,op,item,ticket):
+    return {'domain':'MEDINA/2:active-compute-invocation','grant':grant_id,'op':op,'id':item,
+            'ticket':hash_obj(ticket),'host':ticket['host'],'epoch':ticket['epoch']}
+
 def coffer_message(value):
     """Exact body for the existing owner's Coffer sign-message endpoint."""
     return {'message':canonical(value).decode('utf-8')}
@@ -141,7 +149,7 @@ def coffer_signed(field,value,response,solana_address):
 
 
 class Gateway:
-    def __init__(self,g,ledger,db_path,routes,observer_tokens=None,transport=dispatch_route):
+    def __init__(self,g,ledger,db_path,routes,observer_tokens=None,transport=dispatch_route,active_namespace=None):
         validate_genesis(g);need(g['protocol']=='VQCHAIN/3','VQCHAIN/3 required')
         self.g=g;self.genesis=hash_obj(g);self.ledger=pathlib.Path(ledger);self.path=pathlib.Path(db_path)
         self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -153,8 +161,10 @@ class Gateway:
             if r['kind']=='vlaptop-observe':
                 need(r['target'] not in seats,'vLaptop seat assigned more than once');seats.add(r['target'])
             ids.add(r['id']);self.routes[key]=r
-        self.observer_tokens=observer_tokens or {};self.transport=transport
+        self.observer_tokens=observer_tokens or {};self.transport=transport;self.active_namespace=active_namespace
         with self.db() as db:
+            actual_ns=ar.namespace(db)
+            need(actual_ns==self.active_namespace,'explicit matching Active State namespace required')
             db.executescript("""CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY CHECK(id=1),genesis TEXT NOT NULL,height INTEGER NOT NULL,head TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY,nonce TEXT UNIQUE NOT NULL,grant BLOB NOT NULL,calls INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,revoked INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS revocations(grant_id TEXT PRIMARY KEY);
@@ -172,19 +182,31 @@ class Gateway:
         finally:db.close()
     def read_grant(self,signed,now):
         exact(signed,('grant','signature'));g=signed['grant']
-        exact(g,('domain','genesis','agent','tenant','deployment','delegate','route','nonce','issued','expires','calls','bytes'))
-        need(g['domain']=='MEDINA/1:compute-grant' and g['genesis']==self.genesis and token(g['agent']) and token(g['tenant']) and token(g['nonce']) and digest(g['deployment']) and digest(g['route']),'grant binding')
+        fields=('domain','genesis','agent','tenant','deployment','delegate','route','nonce','issued','expires','calls','bytes')
+        if self.active_namespace:
+            exact(g,fields+('namespace','recovery'));need(g['namespace']==self.active_namespace and g['recovery']=='current-host-receipt-only','active grant namespace/recovery')
+        else:exact(g,fields)
+        need(g['domain']==('MEDINA/2:active-compute-grant' if self.active_namespace else 'MEDINA/1:compute-grant') and g['genesis']==self.genesis and token(g['agent']) and token(g['tenant']) and token(g['nonce']) and digest(g['deployment']) and digest(g['route']),'grant binding')
         b58decode(g['delegate'],32)
         need(integer(g['issued'],0,2**53) and integer(g['expires'],0,2**53) and g['issued']<=now<g['expires'] and 0<g['expires']-g['issued']<=MAX_GRANT_TTL,'expired or invalid grant')
         need(integer(g['calls'],1,32) and integer(g['bytes'],1,MAX_BODY*32),'grant budget')
         verify(bytes.fromhex(self.g['authority']),signed['signature'],g)
         route=self.routes.get(g['route']);need(route and route['tenant']==g['tenant'],'route not assigned to tenant')
         return g,hash_obj(g),route
-    def read_request(self,signed,grant_id,delegate):
+    def read_request(self,signed,grant_id,delegate,ticket=None):
         exact(signed,('request','signature'));r=signed['request']
-        exact(r,('domain','grant','op','id'))
-        need(r==invocation(grant_id,r['op'],r['id']) and r['op'] in ('execute','receipt') and token(r['id']),'request binding')
-        verify(b58decode(delegate,32),signed['signature'],r);return r
+        if self.active_namespace:
+            exact(r,('domain','grant','op','id','ticket','host','epoch'))
+            need(type(ticket)==dict and r==active_invocation(grant_id,r['op'],r['id'],ticket) and r['op'] in ('execute','receipt') and token(r['id']) and digest(r['host']) and integer(r['epoch'],1,2**62),'active request binding')
+            host=bytes.fromhex(r['host'])
+            need(r['op']=='receipt' or host==b58decode(delegate,32),'new host cannot execute prior owner grant')
+            verify(host,signed['signature'],r)
+        else:
+            need(ticket is None,'standalone cannot consume active resource ticket')
+            exact(r,('domain','grant','op','id'))
+            need(r==invocation(grant_id,r['op'],r['id']) and r['op'] in ('execute','receipt') and token(r['id']),'request binding')
+            verify(b58decode(delegate,32),signed['signature'],r)
+        return r
     def admit_ledger(self,db,g):
         state,heads,deployment=ledger_state(self.g,self.ledger)
         height,head=db.execute('SELECT height,head FROM identity').fetchone()
@@ -192,9 +214,16 @@ class Gateway:
         db.execute('UPDATE identity SET height=?,head=? WHERE id=1',(len(heads)-1,heads[-1]))
         a=state['agents'].get(g['agent'])
         return bool(a and a['status']=='running' and deployment.get(g['agent'])==g['deployment']),len(heads)-1,heads[-1]
-    def use(self,grant,request,now=None):
+    def use(self,grant,request,now=None,ticket=None):
         now=int(time.time()) if now is None else now
-        g,gid,route=self.read_grant(grant,now);r=self.read_request(request,gid,g['delegate']);opid=r['id']
+        g,gid,route=self.read_grant(grant,now);r=self.read_request(request,gid,g['delegate'],ticket);opid=r['id']
+        request_hash=hash_obj(r)
+        def active_scope(db):
+            if not self.active_namespace:return MAX_BODY
+            return ar.validate_ticket(db,ticket,self.active_namespace,g['agent'],r['host'],r['epoch'],gid,g['route'],opid,r['op'])
+        if self.active_namespace:
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE');ar.observe_clock(db,g['agent'])
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             allowed,height,head=self.admit_ledger(db,g)
@@ -211,38 +240,62 @@ class Gateway:
             if not allowed:
                 # Commit observed chain high-water even when admission denied.
                 db.commit();raise Refused('agent deployment inactive')
+            scope_limit=active_scope(db)
+            record=ar.recorded(db,g['agent'],opid) if self.active_namespace else None
+            if record:need(record[0]==gid,'logical operation belongs to another grant')
             old=db.execute('SELECT request_hash,state,receipt,body FROM operations WHERE grant_id=? AND id=?',(gid,opid)).fetchone()
             if old:
-                need(old[0]==hash_obj(invocation(gid,'execute',opid)),'request conflict')
+                if self.active_namespace:
+                    need(record and old[0]==record[2] and old[1]==record[5],'resource journal mismatch')
+                    if r['op']=='execute':need(old[0]==request_hash,'execute replay must preserve exact prior ticket and request')
+                else:need(old[0]==hash_obj(invocation(gid,'execute',opid)),'request conflict')
                 if old[1]=='committed':
                     rec=json.loads(old[2]);body=old[3]
-                    need(hashlib.sha256(body).hexdigest()==rec['body_sha256'],'receipt body integrity failure')
+                    need(len(body)<=scope_limit,'receipt exceeds current delegated scope');need(hashlib.sha256(body).hexdigest()==rec['body_sha256'],'receipt body integrity failure')
                     return {'state':'committed','receipt':rec,'body_base64':base64.b64encode(body).decode()}
                 return {'state':'uncertain','request_id':opid}
             need(r['op']=='execute','receipt not found')
             need(not db.execute("SELECT 1 FROM operations WHERE grant_id=? AND state='pending'",(gid,)).fetchone(),'unresolved operation; no new dispatch')
-            limit=min(route['limit'],g['bytes'])
+            limit=min(route['limit'],g['bytes'],scope_limit)
             used_calls,used_bytes=(existing_grant[3],existing_grant[4]) if existing_grant else (0,0)
             need(used_calls<g['calls'] and used_bytes+limit<=g['bytes'],'grant quota exhausted')
             db.execute('INSERT OR IGNORE INTO grants(id,nonce,grant) VALUES(?,?,?)',(gid,g['nonce'],canonical(g)))
             db.execute('UPDATE grants SET calls=calls+1,bytes=bytes+? WHERE id=?',(limit,gid))
-            db.execute('INSERT INTO operations VALUES(?,?,?,?,NULL,NULL)',(gid,opid,hash_obj(r),'pending'))
+            if self.active_namespace:ar.reserve(db,g['agent'],opid,gid,ticket,request_hash)
+            db.execute('INSERT INTO operations VALUES(?,?,?,?,NULL,NULL)',(gid,opid,request_hash,'pending'))
         # This durable reservation is the fence. Unknown after a crash
         # means no implicit retry; each grant pays full reserved quota.
+        # Recheck immediately before dispatch. An admitted operation may
+        # still race a handoff after this lock releases: preserve unknown.
+        if self.active_namespace:
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    active_scope(db);need(not db.execute('SELECT 1 FROM revocations WHERE grant_id=?',(gid,)).fetchone() and int(time.time())<g['expires'],'grant no longer active')
+                    active,_,_=self.admit_ledger(db,g);need(active,'agent no longer active')
+                except (ValueError,Refused):
+                    return {'state':'uncertain','request_id':opid}
         try:body,content_type=self.transport(route,self.observer_tokens,limit)
         except Exception:
             return {'state':'uncertain','request_id':opid}
         need(type(body)==bytes and len(body)<=limit,'transport returned oversized body')
         rec={'domain':'MEDINA/1:compute-receipt','genesis':self.genesis,'grant':gid,'request_id':opid,'agent':g['agent'],'tenant':g['tenant'],'route':g['route'],'height':height,'head':head,'bytes':len(body),'body_sha256':hashlib.sha256(body).hexdigest(),'content_type':content_type,'recorded_at':int(time.time())}
+        if self.active_namespace:rec.update(domain='MEDINA/2:active-compute-receipt',active_namespace=self.active_namespace,host=r['host'],epoch=r['epoch'],resource_ticket=ticket['ticket_id'],checkpoint_root=ticket['root'],checkpoint_version=ticket['version'],checkpoint_receipt=ticket['prior_receipt'])
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            if self.active_namespace:ar.commit(db,g['agent'],opid,gid,request_hash)
             need(db.execute("UPDATE operations SET state='committed',receipt=?,body=? WHERE grant_id=? AND id=? AND state='pending'",(canonical(rec),body,gid,opid)).rowcount==1,'receipt fence')
         # The effect is recorded regardless of a concurrent revoke or
         # lifecycle pause. Recheck authorization before disclosing bytes.
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             allowed,_,_=self.admit_ledger(db,g)
-            if not allowed or int(time.time())>=g['expires'] or db.execute('SELECT 1 FROM revocations WHERE grant_id=?',(gid,)).fetchone():
+            still_current=True
+            if self.active_namespace:
+                ar.observe_clock(db,g['agent'])
+                try:active_scope(db)
+                except ValueError:still_current=False
+            if not still_current or not allowed or int(time.time())>=g['expires'] or db.execute('SELECT 1 FROM revocations WHERE grant_id=?',(gid,)).fetchone():
                 return {'state':'withheld','request_id':opid}
         return {'state':'committed','receipt':rec,'body_base64':base64.b64encode(body).decode()}
     def revoke(self,signed):
@@ -261,7 +314,7 @@ class API(BaseHTTPRequestHandler):
     def send_json(self,status,data):
         b=canonical(data);self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b)
     def do_GET(self):
-        if self.path=='/healthz':self.send_json(200,{'alive':True,'protocol':'MEDINA/1:compute-gateway','network':'PRIVATE_LOOPBACK_OFFCHAIN'})
+        if self.path=='/healthz':self.send_json(200,{'alive':True,'protocol':'MEDINA/2:active-compute-gateway' if self.server.gateway.active_namespace else 'MEDINA/1:compute-gateway','network':'PRIVATE_LOOPBACK_OFFCHAIN'})
         else:self.send_json(404,{'error':'not found'})
     def do_POST(self):
         if self.path not in ('/v1/compute','/v1/revoke'):self.send_json(404,{'error':'not found'});return
@@ -270,14 +323,18 @@ class API(BaseHTTPRequestHandler):
             body=json.loads(self.rfile.read(n),object_pairs_hook=unique_object)
             if self.path=='/v1/revoke':result=self.server.gateway.revoke(body)
             else:
-                exact(body,('grant','request'));result=self.server.gateway.use(body['grant'],body['request'])
+                if self.server.gateway.active_namespace:
+                    exact(body,('grant','request','ticket'));result=self.server.gateway.use(body['grant'],body['request'],ticket=body['ticket'])
+                else:
+                    exact(body,('grant','request'));result=self.server.gateway.use(body['grant'],body['request'])
             self.send_json(200,result)
         except Exception:self.send_json(403,{'error':'invalid or unavailable capability'})
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('genesis');p.add_argument('ledger');p.add_argument('journal');p.add_argument('routes');p.add_argument('--port',type=int,default=8799);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('genesis');p.add_argument('ledger');p.add_argument('journal');p.add_argument('routes');p.add_argument('--port',type=int,default=8799);m=p.add_mutually_exclusive_group(required=True);m.add_argument('--active-namespace');m.add_argument('--standalone-review',action='store_true',help='explicit isolated MEDINA/1 compatibility review');a=p.parse_args()
     os.umask(0o077);routes=json.loads(pathlib.Path(a.routes).read_bytes(),object_pairs_hook=unique_object)
+    if a.standalone_review and any(r.get('kind')!='vlaptop-observe' for r in routes):p.error('standalone review CLI permits only local governed observer fixture')
     tokens={r['id']:os.environ.get('MPN_VLAPTOP_OBSERVER_'+r['id'],'') for r in routes if r.get('kind')=='vlaptop-observe'}
     server=ThreadingHTTPServer(('127.0.0.1',a.port),API)
-    server.gateway=Gateway(json.loads(pathlib.Path(a.genesis).read_bytes(),object_pairs_hook=unique_object),a.ledger,a.journal,routes,tokens);server.serve_forever()
+    server.gateway=Gateway(json.loads(pathlib.Path(a.genesis).read_bytes(),object_pairs_hook=unique_object),a.ledger,a.journal,routes,tokens,active_namespace=a.active_namespace);server.serve_forever()
 if __name__=='__main__':main()

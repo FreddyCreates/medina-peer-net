@@ -180,3 +180,13 @@ message-signature format offline without custody access. See
 [the protocol and verification boundaries](docs/compute-gateway.md).
 It does not activate public Internet, Solana on-chain execution, hosted Capsula
 workers, native desktop control, or financial actions.
+
+### Integrated Active State resource continuity
+
+The Active State continuity kernel, existing native VQCHAIN, and scoped
+resource gateway now share an opt-in single-journal admission boundary.
+An owner-signed active resource grant names the logical agent's namespace;
+a current-host/epoch resource ticket gates dispatch, and after handoff the
+new host can recover the exact original receipt without repeating the effect.
+See [integrated host continuity and resource protocol](docs/active-resource-integration.md)
+for the tested conservative unknown-state fence and remaining external-call race.

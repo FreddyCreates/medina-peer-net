@@ -69,3 +69,12 @@ MPN_TEST_VLAPTOP_CHECKOUT=/private/vlaptop PYTHONPATH=. python -m unittest disco
 ```
 
 No external Internet, actual Coffer key, real funds or Solana RPC is used by these checks. Before a public rollout: real independent-host worker identity and lease protocol, ingress TLS/authentication and rate limits, private DNS/network egress firewall (including platform-specific address ranges), bounded DNS resolution, process/container isolation, encrypted storage and retention, explicit live wallet ownership approval, actual on-chain program IDs and finalized state proof, and independent security review. Do not expose this service as a public relay.
+
+## Combined branch update
+
+Use [Active State resource integration](active-resource-integration.md) for the
+current integrated CLI and MEDINA/2 host-bound grant. The standalone MEDINA/1
+examples above describe the isolated original review API; the current CLI
+requires an explicit integrated namespace, or an explicit local-observer-only
+compatibility review mode. Do not use the original standalone review path as an
+alternative production authority.
